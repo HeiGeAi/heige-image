@@ -17,7 +17,13 @@ from urllib.parse import urljoin, urlsplit
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-_ALLOWED_CONTENT_TYPES = {"image/png"}
+_GIF_MAGIC = (b"GIF87a", b"GIF89a")
+_ALLOWED_CONTENT_TYPES = {
+    "png": {"image/png"},
+    "gif": {"image/gif"},
+}
+_OUTPUT_SUFFIXES = {"png": ".png", "gif": ".gif"}
+_MAX_GIF_FRAMES = 256
 _PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 _PNG_BIT_DEPTHS = {
     0: {1, 2, 4, 8, 16},
@@ -38,12 +44,37 @@ class OutputPathError(ValueError):
     """The requested output path is unsafe."""
 
 
-def extract_image_result(response) -> tuple[str | None, str | None]:
-    """Read the image URL or base64 data from a successful API response."""
+def normalize_format(image_format: str) -> str:
+    """Normalize a requested image format and reject unsupported ones."""
+    normalized = (image_format or "png").strip().lower()
+    if normalized not in _OUTPUT_SUFFIXES:
+        raise ImageResponseError(
+            f"不支持的输出格式: {image_format!r}，可选: {', '.join(sorted(_OUTPUT_SUFFIXES))}"
+        )
+    return normalized
+
+
+def extract_image_result(
+    response,
+    *,
+    image_format: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Read the image URL or base64 data from a successful API response.
+
+    When ``image_format`` is given and the response declares ``output_format``,
+    the two must agree; older relays that omit the field are accepted.
+    """
     try:
         payload = response.json()
     except ValueError as exc:
         raise ImageResponseError("API 响应体不是有效 JSON") from exc
+
+    if image_format is not None:
+        declared = payload.get("output_format") if isinstance(payload, dict) else None
+        if isinstance(declared, str) and declared.strip().lower() != image_format:
+            raise ImageResponseError(
+                f"API 返回格式 {declared!r} 与请求的 {image_format!r} 不一致"
+            )
 
     items = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
@@ -174,26 +205,185 @@ def _decode_png(data: bytes) -> None:
         raise ImageResponseError("PNG 像素数据无法完整解码") from exc
 
 
+def _skip_gif_sub_blocks(data: bytes, offset: int) -> int:
+    while True:
+        if offset >= len(data):
+            raise ImageResponseError("GIF 子块被截断")
+        size = data[offset]
+        offset += 1
+        if size == 0:
+            return offset
+        if offset + size > len(data):
+            raise ImageResponseError("GIF 子块数据被截断")
+        offset += size
+
+
+def _validate_gif(
+    data: bytes,
+    *,
+    expected_frames: int | None = None,
+    expected_size: tuple[int, int] | None = None,
+    expected_delay_ms: int | None = None,
+) -> None:
+    """Walk the complete GIF container and verify the animation contract."""
+    if data[:6] not in _GIF_MAGIC:
+        raise ImageResponseError("响应内容不是有效的 GIF 图片")
+    if len(data) < 13:
+        raise ImageResponseError("GIF 文件头被截断")
+
+    screen_width, screen_height, packed = struct.unpack("<HHB", data[6:11])
+    if not screen_width or not screen_height or screen_width * screen_height > _MAX_PIXELS:
+        raise ImageResponseError("GIF 逻辑屏幕尺寸无效或过大")
+    if expected_size is not None and (screen_width, screen_height) != expected_size:
+        raise ImageResponseError(
+            f"GIF 画布 {screen_width}x{screen_height} 与请求的 "
+            f"{expected_size[0]}x{expected_size[1]} 不一致"
+        )
+
+    offset = 13
+    if packed & 0x80:
+        offset += 3 * (2 ** ((packed & 0x07) + 1))
+        if offset > len(data):
+            raise ImageResponseError("GIF 全局调色板被截断")
+
+    frames = 0
+    delays: list[int | None] = []
+    pending_delay: int | None = None
+    saw_trailer = False
+
+    while offset < len(data):
+        introducer = data[offset]
+        offset += 1
+
+        if introducer == 0x3B:  # trailer
+            if offset != len(data):
+                raise ImageResponseError("GIF trailer 后存在多余数据")
+            saw_trailer = True
+            break
+
+        if introducer == 0x2C:  # image descriptor
+            if offset + 9 > len(data):
+                raise ImageResponseError("GIF 图像描述符被截断")
+            left, top, width, height, image_packed = struct.unpack(
+                "<HHHHB", data[offset:offset + 9]
+            )
+            offset += 9
+            if not width or not height:
+                raise ImageResponseError("GIF 帧尺寸无效")
+            if left + width > screen_width or top + height > screen_height:
+                raise ImageResponseError("GIF 帧超出逻辑屏幕范围")
+            if image_packed & 0x80:
+                offset += 3 * (2 ** ((image_packed & 0x07) + 1))
+                if offset > len(data):
+                    raise ImageResponseError("GIF 局部调色板被截断")
+            if offset >= len(data):
+                raise ImageResponseError("GIF 缺少 LZW 最小码长")
+            min_code_size = data[offset]
+            offset += 1
+            if not 2 <= min_code_size <= 8:
+                raise ImageResponseError("GIF LZW 最小码长无效")
+            offset = _skip_gif_sub_blocks(data, offset)
+            frames += 1
+            delays.append(pending_delay)
+            pending_delay = None
+            if frames > _MAX_GIF_FRAMES:
+                raise ImageResponseError("GIF 帧数超出上限")
+            continue
+
+        if introducer == 0x21:  # extension
+            if offset >= len(data):
+                raise ImageResponseError("GIF 扩展块被截断")
+            label = data[offset]
+            offset += 1
+            if label == 0xF9:  # graphic control extension
+                if offset >= len(data):
+                    raise ImageResponseError("GIF 图形控制扩展被截断")
+                block_size = data[offset]
+                offset += 1
+                if block_size != 4 or offset + 4 > len(data):
+                    raise ImageResponseError("GIF 图形控制扩展长度无效")
+                delay_centiseconds = struct.unpack("<H", data[offset + 1:offset + 3])[0]
+                offset += 4
+                if offset >= len(data) or data[offset] != 0:
+                    raise ImageResponseError("GIF 图形控制扩展未正确结束")
+                offset += 1
+                pending_delay = delay_centiseconds * 10
+            else:
+                offset = _skip_gif_sub_blocks(data, offset)
+            continue
+
+        raise ImageResponseError(f"GIF 包含未知块类型: 0x{introducer:02x}")
+
+    if not saw_trailer:
+        raise ImageResponseError("GIF 缺少 trailer")
+    if frames == 0:
+        raise ImageResponseError("GIF 不含任何帧")
+    if expected_frames is not None and frames != expected_frames:
+        raise ImageResponseError(f"GIF 帧数 {frames} 与请求的 {expected_frames} 不一致")
+
+    if expected_delay_ms is not None:
+        expected_centiseconds = max(1, (expected_delay_ms + 5) // 10)
+        for index, delay in enumerate(delays):
+            # GIF89a 以 10ms 为单位存储帧时长；编码器把 0 当作“未指定”。
+            if delay is not None and delay not in (0, expected_centiseconds * 10):
+                raise ImageResponseError(
+                    f"GIF 第 {index + 1} 帧时长 {delay}ms 与请求的 "
+                    f"{expected_delay_ms}ms 不一致"
+                )
+
+
+def _decode_gif(data: bytes, *, expected_frames: int | None = None) -> None:
+    Image = _image_decoder()
+    try:
+        with Image.open(io.BytesIO(data), formats=["GIF"]) as decoded:
+            if not getattr(decoded, "is_animated", False):
+                raise ImageResponseError("GIF 不是动图（只有一个静止帧）")
+            if expected_frames is not None and decoded.n_frames != expected_frames:
+                raise ImageResponseError(
+                    f"GIF 帧数 {decoded.n_frames} 与请求的 {expected_frames} 不一致"
+                )
+            for index in range(decoded.n_frames):
+                decoded.seek(index)
+                decoded.load()
+    except ImageResponseError:
+        raise
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
+        raise ImageResponseError("GIF 像素数据无法完整解码") from exc
+
+
 def validate_image_bytes(
     data: bytes,
     *,
     content_type: str | None = None,
     max_bytes: int = MAX_IMAGE_BYTES,
+    image_format: str = "png",
+    expected_frames: int | None = None,
+    expected_size: tuple[int, int] | None = None,
+    expected_delay_ms: int | None = None,
 ) -> bytes:
-    """Return a complete PNG payload or raise a user-facing validation error."""
+    """Return a complete, decodable PNG/GIF payload or raise a validation error."""
+    image_format = normalize_format(image_format)
     if not data:
         raise ImageResponseError("图片响应为空")
     if len(data) > max_bytes:
         raise ImageResponseError(f"图片响应过大，最大允许 {max_bytes} 字节")
 
-    normalized_type = None
     if content_type is not None:
         normalized_type = content_type.split(";", 1)[0].strip().lower()
-        if normalized_type not in _ALLOWED_CONTENT_TYPES:
+        if normalized_type not in _ALLOWED_CONTENT_TYPES[image_format]:
             raise ImageResponseError(f"不支持的图片 Content-Type: {content_type}")
 
-    _validate_png(data)
-    _decode_png(data)
+    if image_format == "png":
+        _validate_png(data)
+        _decode_png(data)
+    else:
+        _validate_gif(
+            data,
+            expected_frames=expected_frames,
+            expected_size=expected_size,
+            expected_delay_ms=expected_delay_ms,
+        )
+        _decode_gif(data, expected_frames=expected_frames)
     return data
 
 
@@ -233,8 +423,17 @@ def validate_image_url(url: str) -> str:
     return url
 
 
-def decode_base64_image(b64_data: str, *, max_bytes: int = MAX_IMAGE_BYTES) -> bytes:
-    """Bound and validate a base64-encoded PNG before full allocation."""
+def decode_base64_image(
+    b64_data: str,
+    *,
+    max_bytes: int = MAX_IMAGE_BYTES,
+    image_format: str = "png",
+    expected_frames: int | None = None,
+    expected_size: tuple[int, int] | None = None,
+    expected_delay_ms: int | None = None,
+) -> bytes:
+    """Bound and validate a base64-encoded image before full allocation."""
+    image_format = normalize_format(image_format)
     max_encoded_len = ((max_bytes + 2) // 3) * 4
     if len(b64_data) > max_encoded_len:
         raise ImageResponseError(f"图片响应过大，最大允许 {max_bytes} 字节")
@@ -242,7 +441,14 @@ def decode_base64_image(b64_data: str, *, max_bytes: int = MAX_IMAGE_BYTES) -> b
         raw = base64.b64decode(b64_data, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ImageResponseError(f"base64 数据无效: {exc}") from exc
-    return validate_image_bytes(raw, max_bytes=max_bytes)
+    return validate_image_bytes(
+        raw,
+        max_bytes=max_bytes,
+        image_format=image_format,
+        expected_frames=expected_frames,
+        expected_size=expected_size,
+        expected_delay_ms=expected_delay_ms,
+    )
 
 
 def download_image_bytes(
@@ -251,9 +457,14 @@ def download_image_bytes(
     timeout: float = 60,
     max_redirects: int = 5,
     max_bytes: int = MAX_IMAGE_BYTES,
+    image_format: str = "png",
+    expected_frames: int | None = None,
+    expected_size: tuple[int, int] | None = None,
+    expected_delay_ms: int | None = None,
     client_factory=None,
 ) -> bytes:
-    """Download a PNG while validating every redirect hop against the SSRF guard."""
+    """Download an image while validating every redirect hop against the SSRF guard."""
+    image_format = normalize_format(image_format)
     if client_factory is None:
         import httpx
 
@@ -272,17 +483,33 @@ def download_image_bytes(
                     current_url = urljoin(current_url, location.strip())
                     continue
                 img_resp.raise_for_status()
-                return validate_image_response(img_resp, max_bytes=max_bytes)
+                return validate_image_response(
+                    img_resp,
+                    max_bytes=max_bytes,
+                    image_format=image_format,
+                    expected_frames=expected_frames,
+                    expected_size=expected_size,
+                    expected_delay_ms=expected_delay_ms,
+                )
     raise ImageResponseError(f"图片下载重定向超过上限 ({max_redirects})")
 
 
-def validate_image_response(response, *, max_bytes: int = MAX_IMAGE_BYTES) -> bytes:
-    """Read and validate a streamed HTTP PNG response with a hard byte limit."""
+def validate_image_response(
+    response,
+    *,
+    max_bytes: int = MAX_IMAGE_BYTES,
+    image_format: str = "png",
+    expected_frames: int | None = None,
+    expected_size: tuple[int, int] | None = None,
+    expected_delay_ms: int | None = None,
+) -> bytes:
+    """Read and validate a streamed HTTP image response with a hard byte limit."""
+    image_format = normalize_format(image_format)
     content_type = response.headers.get("Content-Type")
     if not content_type:
         raise ImageResponseError("图片响应缺少 Content-Type")
     normalized_type = content_type.split(";", 1)[0].strip().lower()
-    if normalized_type not in _ALLOWED_CONTENT_TYPES:
+    if normalized_type not in _ALLOWED_CONTENT_TYPES[image_format]:
         raise ImageResponseError(f"不支持的图片 Content-Type: {content_type}")
     content_length = response.headers.get("Content-Length")
     if content_length:
@@ -303,18 +530,26 @@ def validate_image_response(response, *, max_bytes: int = MAX_IMAGE_BYTES) -> by
         bytes(payload),
         content_type=content_type,
         max_bytes=max_bytes,
+        image_format=image_format,
+        expected_frames=expected_frames,
+        expected_size=expected_size,
+        expected_delay_ms=expected_delay_ms,
     )
 
 
-def validate_output_path(output_path: str | Path) -> Path:
-    """Validate and prepare a PNG destination before any paid request."""
+def validate_output_path(output_path: str | Path, *, image_format: str = "png") -> Path:
+    """Validate and prepare an output destination before any paid request."""
+    image_format = normalize_format(image_format)
     try:
         _image_decoder()  # Fail before a provider request if decoding is unavailable.
     except ImageResponseError as exc:
         raise OutputPathError(str(exc)) from exc
     requested = Path(output_path).expanduser()
-    if requested.suffix.lower() != ".png":
-        raise OutputPathError(f"输出文件必须使用 .png 扩展名: {requested}")
+    expected_suffix = _OUTPUT_SUFFIXES[image_format]
+    if requested.suffix.lower() != expected_suffix:
+        raise OutputPathError(
+            f"输出文件必须使用 {expected_suffix} 扩展名: {requested}"
+        )
     if requested.is_symlink():
         raise OutputPathError(f"输出路径不能是符号链接: {requested}")
 
@@ -336,7 +571,7 @@ def validate_output_path(output_path: str | Path) -> Path:
     return output
 
 
-def preflight_batch_outputs(tasks: list) -> list:
+def preflight_batch_outputs(tasks: list, *, default_output_format: str = "png") -> list:
     """Validate the entire batch before starting any provider request.
 
     Return copies with canonical destinations so relative and symlink-parent
@@ -348,7 +583,13 @@ def preflight_batch_outputs(tasks: list) -> list:
     for index, task in enumerate(tasks):
         if not isinstance(task, dict) or not task.get("output"):
             raise OutputPathError(f"任务 #{index + 1} 缺少 output")
-        output = validate_output_path(task["output"])
+        image_format = task.get("output_format", default_output_format)
+        if not isinstance(image_format, str) or image_format not in _OUTPUT_SUFFIXES:
+            raise OutputPathError(
+                f"任务 #{index + 1} 的 output_format 非法: {image_format!r}，"
+                f"可选: {', '.join(sorted(_OUTPUT_SUFFIXES))}"
+            )
+        output = validate_output_path(task["output"], image_format=image_format)
         stat = output.parent.stat()
         directory = (stat.st_dev, stat.st_ino)
         if directory not in directory_rules:
@@ -371,10 +612,25 @@ def preflight_batch_outputs(tasks: list) -> list:
     return prepared
 
 
-def atomic_write_image(output_path: str | Path, data: bytes) -> Path:
+def atomic_write_image(
+    output_path: str | Path,
+    data: bytes,
+    *,
+    image_format: str = "png",
+    expected_frames: int | None = None,
+    expected_size: tuple[int, int] | None = None,
+    expected_delay_ms: int | None = None,
+) -> Path:
     """Atomically write validated image data without following an output symlink."""
-    validate_image_bytes(data)
-    output = validate_output_path(output_path)
+    image_format = normalize_format(image_format)
+    validate_image_bytes(
+        data,
+        image_format=image_format,
+        expected_frames=expected_frames,
+        expected_size=expected_size,
+        expected_delay_ms=expected_delay_ms,
+    )
+    output = validate_output_path(output_path, image_format=image_format)
     real_parent = output.parent
 
     temp_path: Path | None = None
