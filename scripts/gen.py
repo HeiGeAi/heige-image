@@ -11,7 +11,8 @@ API 通用化设计：
   - 国内想直接生成可以用 gptx.cc 这个渠道（OpenAI 兼容，base_url 填 https://api.gptx.cc/v1）
 
 脚本特性：
-  - ASPECT_SIZE_MAP 三尺寸映射（方 / 横 / 竖），扩散模型实际只出这三种
+  - 默认三尺寸映射（方 / 横 / 竖）；gpt-image-2.5 / 2.6 可用 --size 指定精确像素
+  - gpt-image-2.6 支持动态 GIF：--output-format gif + --frame-count + --frame-duration-ms
   - 下载使用有界流式读取并跟随重定向，避免 301 掉图和超大响应耗尽内存
   - --spec：从规格文件 prompts/NN-主题.md 提取「最终 Prompt」直接出图，规格即真相
   - --prompt：临时直接给提示词，不落规格（不推荐常用，规格机制才防漂移）
@@ -20,15 +21,15 @@ API 通用化设计：
 
 配置 API（任选一种）：
     # 1. 配置文件 ~/.heige-image/config.json
-    {"base_url": "https://api.openai.com/v1", "api_key": "sk-xxx", "model": "gpt-image-2"}
+    {"base_url": "https://api.openai.com/v1", "api_key": "sk-xxx", "model": "gpt-image-2.6-sunburst"}
 
     # 2. 环境变量
     export HEIGE_IMAGE_BASE_URL=https://api.openai.com/v1
     export HEIGE_IMAGE_API_KEY=sk-xxx
-    export HEIGE_IMAGE_MODEL=gpt-image-2
+    export HEIGE_IMAGE_MODEL=gpt-image-2.6-sunburst
 
     # 3. 命令行参数（优先级最高）
-    python gen.py --base-url https://api.openai.com/v1 --api-key sk-xxx --model gpt-image-2 ...
+    python gen.py --base-url https://api.openai.com/v1 --api-key sk-xxx --model gpt-image-2.6-sunburst ...
 
 用法:
     # 规格文件出图（主推：先落 prompts/NN.md 规格，再出图）
@@ -36,6 +37,10 @@ API 通用化设计：
 
     # 临时直给提示词
     python gen.py --prompt "描述" [-ar 16:9] [-o ./outimage/x.png] [--retry 3]
+
+    # 动态 GIF（仅 gpt-image-2.6 系列；帧数 2～16，每帧时长 20～2000ms）
+    python gen.py --prompt "a fox waving, seamless loop" --output-format gif \
+        [-ar 16:9] [--frame-count 9] [--frame-duration-ms 200] -o ./outimage/fox.gif
 
     # 并发批量
     python gen.py --batch tasks.json [--workers 2] [--max-n 6] [--retry 3]
@@ -92,13 +97,31 @@ except ImportError:
         preflight_batch_outputs,
     )
 
+try:
+    from .model_profiles import (
+        DEFAULT_MODEL,
+        DEFAULT_OUTPUT_FORMAT,
+        VALID_OUTPUT_FORMATS,
+        gif_error_hint,
+        parse_size,
+        resolve_request_options,
+    )
+except ImportError:
+    from model_profiles import (
+        DEFAULT_MODEL,
+        DEFAULT_OUTPUT_FORMAT,
+        VALID_OUTPUT_FORMATS,
+        gif_error_hint,
+        parse_size,
+        resolve_request_options,
+    )
+
 # ---------------------------------------------------------------------------
 # 渠道配置（通用：对接任意 OpenAI 兼容图像生成 API）
 # ---------------------------------------------------------------------------
 
 # 默认 base_url 给 OpenAI 官方，用户可换成任意兼容中转（如 gptx.cc）
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_MODEL = "gpt-image-2"
 # heige-image 自己的配置文件，存 base_url + api_key + model
 CONFIG_DIR = Path.home() / ".heige-image"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -114,7 +137,7 @@ VALID_ASPECT_RATIOS = [
     "3:2", "2:3", "21:9", "5:4", "4:5",
 ]
 
-# aspect_ratio -> size（gpt-image-2 实际只出方 / 横 / 竖三种，按最接近比例映射）
+# aspect_ratio -> size（默认三桶；gpt-image-2.5 / 2.6 可用 --size 覆盖为精确像素）
 ASPECT_SIZE_MAP = {
     "1:1": "1024x1024",
     "16:9": "1536x1024",
@@ -181,7 +204,7 @@ def resolve_api_key(cli_key: str | None = None, config: dict | None = None) -> s
     print(
         "错误: 未找到 API Key。请通过以下方式之一配置：\n"
         f"  1. 写配置文件 {CONFIG_FILE}，内容: "
-        "{\"base_url\": \"https://api.openai.com/v1\", \"api_key\": \"sk-xxx\", \"model\": \"gpt-image-2\"}\n"
+        "{\"base_url\": \"https://api.openai.com/v1\", \"api_key\": \"sk-xxx\", \"model\": \"gpt-image-2.6-sunburst\"}\n"
         "  2. 设置环境变量 HEIGE_IMAGE_API_KEY=sk-xxx\n"
         "  3. 使用 --api-key sk-xxx 命令行参数\n"
         "  （国内想直接生成可以用 gptx.cc 渠道，base_url 填 https://api.gptx.cc/v1）",
@@ -205,7 +228,7 @@ def resolve_base_url(cli_base_url: str | None = None, config: dict | None = None
 
 
 def resolve_model(cli_model: str | None = None, config: dict | None = None) -> str:
-    # 优先级：命令行 > 环境变量 > 配置文件 > 默认 gpt-image-2
+    # 优先级：命令行 > 环境变量 > 配置文件 > 默认 gpt-image-2.6-sunburst
     if cli_model:
         return cli_model.strip()
     env_model = os.environ.get("HEIGE_IMAGE_MODEL", "").strip()
@@ -287,10 +310,10 @@ def parse_spec(spec_path: str) -> dict:
     return {"prompt": prompt, "aspect_ratio": _extract_aspect_from_spec(text)}
 
 
-def _spec_default_output(spec_path: str) -> str:
-    """规格没指定 -o 时，默认把图落到 outimage/同名.png。"""
+def _spec_default_output(spec_path: str, output_format: str = "png") -> str:
+    """规格没指定 -o 时，默认把图落到 outimage/同名.<格式>。"""
     stem = Path(spec_path).stem
-    return str(OUTPUT_DIR / f"{stem}.png")
+    return str(OUTPUT_DIR / f"{stem}.{output_format}")
 
 
 # ---------------------------------------------------------------------------
@@ -323,15 +346,38 @@ def _generate_core(
     output_path: str | None = None,
     max_retries: int = 3,
     task_label: str = "",
+    *,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
+    size: str | None = None,
+    quality: str | None = None,
+    complexity: str | None = None,
+    frame_count: int | None = None,
+    frame_duration_ms: int | None = None,
 ) -> dict:
     tag = f"[heige-image{' ' + task_label if task_label else ''}]"
-    if output_path is None:
-        output_path = str(OUTPUT_DIR / "output.png")
     try:
-        output_path = str(validate_output_path(output_path))
+        options = resolve_request_options(
+            model=model,
+            aspect_ratio=aspect_ratio,
+            size_map=ASPECT_SIZE_MAP,
+            output_format=output_format,
+            size=size,
+            quality=quality,
+            complexity=complexity,
+            frame_count=frame_count,
+            frame_duration_ms=frame_duration_ms,
+        )
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+
+    output_format = options["output_format"]
+    if output_path is None:
+        output_path = str(OUTPUT_DIR / f"output.{output_format}")
+    try:
+        output_path = str(validate_output_path(output_path, image_format=output_format))
     except (OSError, OutputPathError) as e:
         return {"success": False, "error": f"输出路径校验失败: {e}"}
-    resolved_size = ASPECT_SIZE_MAP.get(aspect_ratio, "1024x1024")
+    resolved_size = options["size"]
 
     payload = {
         "model": model,
@@ -339,9 +385,30 @@ def _generate_core(
         "size": resolved_size,
         "n": 1,
     }
+    if output_format != "png":
+        payload["output_format"] = output_format
+    if options["quality"]:
+        payload["quality"] = options["quality"]
+    if options["complexity"]:
+        payload["complexity"] = options["complexity"]
+    if output_format == "gif":
+        payload["frame_count"] = options["frame_count"]
+        payload["frame_duration_ms"] = options["frame_duration_ms"]
 
     _safe_print(f"{tag} 正在生成图片...")
-    _safe_print(f"{tag}   宽高比: {aspect_ratio} -> {resolved_size} | 超时: {TIMEOUT_SECONDS}s")
+    if size:
+        size_label = f"尺寸 {resolved_size}（--size 覆盖比例桶）"
+    else:
+        size_label = f"宽高比 {aspect_ratio} -> {resolved_size}"
+    if output_format == "gif":
+        _safe_print(
+            f"{tag}   GIF: 每帧 {size_label} | "
+            f"{options['frame_count']} 帧 × {options['frame_duration_ms']}ms"
+            f"（循环 {options['frame_count'] * options['frame_duration_ms'] / 1000:.1f}s）"
+            f" | 超时: {TIMEOUT_SECONDS}s"
+        )
+    else:
+        _safe_print(f"{tag}   {size_label} | 超时: {TIMEOUT_SECONDS}s")
 
     resp = None
     last_error = None
@@ -395,31 +462,41 @@ def _generate_core(
             err_detail = json.dumps(resp.json(), indent=2, ensure_ascii=False)[:500]
         except Exception:
             err_detail = resp.text[:500]
+        if output_format == "gif" and resp.status_code == 400:
+            err_detail += gif_error_hint(err_detail)
         return {"success": False, "error": f"HTTP {resp.status_code}: {err_detail}"}
     else:
         return {"success": False, "error": f"重试 {max_retries} 次仍然失败。最后错误: {last_error}"}
 
     try:
-        image_url, b64_data = extract_image_result(resp)
+        image_url, b64_data = extract_image_result(resp, image_format=output_format)
     except ImageResponseError as e:
         return {"success": False, "error": str(e)}
+
+    expected_size = parse_size(resolved_size)
+    validate_kwargs = {
+        "image_format": output_format,
+        "expected_frames": options["frame_count"] if output_format == "gif" else None,
+        "expected_size": expected_size if output_format == "gif" else None,
+        "expected_delay_ms": options["frame_duration_ms"] if output_format == "gif" else None,
+    }
 
     if image_url:
         try:
             validate_image_url(image_url)
             _safe_print(f"{tag} 下载图片 from: {redact_url(image_url)}")
-            image_bytes = download_image_bytes(image_url, timeout=60)
+            image_bytes = download_image_bytes(image_url, timeout=90, **validate_kwargs)
         except (httpx.HTTPError, ImageResponseError) as e:
             return {"success": False, "error": f"图片下载校验失败: {e}"}
     else:
         _safe_print(f"{tag} 解码 base64 图片...")
         try:
-            image_bytes = decode_base64_image(b64_data)
+            image_bytes = decode_base64_image(b64_data, **validate_kwargs)
         except (binascii.Error, ValueError, ImageResponseError) as e:
             return {"success": False, "error": f"base64 图片校验失败: {e}"}
 
     try:
-        out = atomic_write_image(output_path, image_bytes)
+        out = atomic_write_image(output_path, image_bytes, **validate_kwargs)
     except (OSError, OutputPathError, ImageResponseError) as e:
         return {"success": False, "error": f"图片写入失败: {e}"}
 
@@ -429,6 +506,9 @@ def _generate_core(
     return {
         "success": True,
         "path": str(out),
+        "format": output_format,
+        "size": resolved_size,
+        "frames": options["frame_count"] if output_format == "gif" else 1,
         "size_kb": round(size_kb, 1),
         "elapsed": round(elapsed, 1),
     }
@@ -442,6 +522,13 @@ def generate(
     aspect_ratio: str = "1:1",
     output_path: str | None = None,
     max_retries: int = 3,
+    *,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
+    size: str | None = None,
+    quality: str | None = None,
+    complexity: str | None = None,
+    frame_count: int | None = None,
+    frame_duration_ms: int | None = None,
 ) -> str:
     result = _generate_core(
         prompt=prompt,
@@ -451,6 +538,12 @@ def generate(
         aspect_ratio=aspect_ratio,
         output_path=output_path,
         max_retries=max_retries,
+        output_format=output_format,
+        size=size,
+        quality=quality,
+        complexity=complexity,
+        frame_count=frame_count,
+        frame_duration_ms=frame_duration_ms,
     )
     if not result["success"]:
         print(f"错误: {result['error']}", file=sys.stderr)
@@ -469,12 +562,36 @@ def generate_batch(
     model: str,
     workers: int = 0,
     max_retries: int = 3,
+    *,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
+    size: str | None = None,
+    quality: str | None = None,
+    complexity: str | None = None,
+    frame_count: int | None = None,
+    frame_duration_ms: int | None = None,
 ) -> list:
     try:
-        tasks = preflight_batch_outputs(tasks)
+        tasks = preflight_batch_outputs(tasks, default_output_format=output_format)
     except (OSError, ValueError, TypeError) as exc:
         return [{"success": False, "index": i, "error": f"批量输出校验失败: {exc}"}
                 for i in range(len(tasks))]
+    # 全部任务的模型能力 / 参数在发第一个付费请求前校验完。
+    for index, task in enumerate(tasks):
+        try:
+            resolve_request_options(
+                model=model,
+                aspect_ratio=task.get("aspect_ratio", "1:1"),
+                size_map=ASPECT_SIZE_MAP,
+                output_format=task.get("output_format", output_format),
+                size=task.get("size", size),
+                quality=task.get("quality", quality),
+                complexity=task.get("complexity", complexity),
+                frame_count=task.get("frame_count", frame_count),
+                frame_duration_ms=task.get("frame_duration_ms", frame_duration_ms),
+            )
+        except ValueError as exc:
+            return [{"success": False, "index": i, "error": f"批量参数校验失败: {exc}"}
+                    for i in range(len(tasks))]
     num_tasks = len(tasks)
 
     if workers <= 0:
@@ -496,6 +613,12 @@ def generate_batch(
             output_path=task["output"],
             max_retries=max_retries,
             task_label=f"#{index + 1}",
+            output_format=task.get("output_format", output_format),
+            size=task.get("size", size),
+            quality=task.get("quality", quality),
+            complexity=task.get("complexity", complexity),
+            frame_count=task.get("frame_count", frame_count),
+            frame_duration_ms=task.get("frame_duration_ms", frame_duration_ms),
         )
         result["index"] = index
         return index, result
@@ -541,7 +664,31 @@ def main():
     )
     parser.add_argument(
         "--model", default=None,
-        help="模型名（优先级 CLI > 环境变量 HEIGE_IMAGE_MODEL > 配置文件 > 默认 gpt-image-2）",
+        help="模型名（优先级 CLI > 环境变量 HEIGE_IMAGE_MODEL > 配置文件 > 默认 gpt-image-2.6-sunburst）",
+    )
+    parser.add_argument(
+        "--output-format", default=DEFAULT_OUTPUT_FORMAT, choices=VALID_OUTPUT_FORMATS,
+        help="输出格式：png（默认）或 gif（动图，仅 gpt-image-2.6 系列）",
+    )
+    parser.add_argument(
+        "--size", default=None, metavar="WxH",
+        help="自定义像素尺寸（宽高均为 16 的倍数；GIF 模式下表示每一帧的尺寸）",
+    )
+    parser.add_argument(
+        "--quality", default=None, choices=["low", "medium", "high", "xhigh", "max", "auto"],
+        help="画质档位（2.6 / 2.5 支持 xhigh、max；gpt-image-2 只到 high）",
+    )
+    parser.add_argument(
+        "--complexity", default=None, choices=["low", "medium", "high"],
+        help="构图规划复杂度（仅 gpt-image-2.6；不传用模型默认）",
+    )
+    parser.add_argument(
+        "--frame-count", type=int, default=None, metavar="N",
+        help="GIF 帧数 2～16（默认 9，仅 --output-format gif）",
+    )
+    parser.add_argument(
+        "--frame-duration-ms", type=int, default=None, metavar="MS",
+        help="GIF 每帧时长 20～2000 毫秒（默认 200，按 10ms 取整）",
     )
 
     # 三选一输入：规格文件 / 临时提示词 / 批量
@@ -601,6 +748,12 @@ def main():
     base_url = resolve_base_url(args.base_url, config)
     api_key = resolve_api_key(args.api_key, config)
     model = resolve_model(args.model, config)
+    if model.strip().lower() == "gpt-image-2":
+        print(
+            "提示: gpt-image-2 将于 2027-02-10 下线，建议改用 gpt-image-2.6-sunburst"
+            "（或 gpt-image-2.6-flare）。",
+            file=sys.stderr,
+        )
 
     # ---- 批量模式 ----
     if args.batch:
@@ -655,6 +808,12 @@ def main():
             model=model,
             workers=args.workers,
             max_retries=args.retry,
+            output_format=args.output_format,
+            size=args.size,
+            quality=args.quality,
+            complexity=args.complexity,
+            frame_count=args.frame_count,
+            frame_duration_ms=args.frame_duration_ms,
         )
 
         print("\n" + json.dumps(results, indent=2, ensure_ascii=False))
@@ -669,13 +828,16 @@ def main():
         prompt = spec["prompt"]
         # 宽高比优先级：命令行 > 规格自描述 > 默认 1:1
         aspect_ratio = args.aspect_ratio or spec["aspect_ratio"] or "1:1"
-        output_path = args.output or _spec_default_output(args.spec)
-        print(f"[heige-image] 规格驱动: {args.spec} | 宽高比 {aspect_ratio} | 输出 {output_path}")
+        output_path = args.output or _spec_default_output(args.spec, args.output_format)
+        print(
+            f"[heige-image] 规格驱动: {args.spec} | 格式 {args.output_format} | "
+            f"宽高比 {aspect_ratio} | 输出 {output_path}"
+        )
     # ---- 单图：临时提示词模式 ----
     else:
         prompt = args.prompt
         aspect_ratio = args.aspect_ratio or "1:1"
-        output_path = args.output or str(OUTPUT_DIR / "output.png")
+        output_path = args.output or str(OUTPUT_DIR / f"output.{args.output_format}")
 
     generate(
         prompt=prompt,
@@ -685,6 +847,12 @@ def main():
         aspect_ratio=aspect_ratio,
         output_path=output_path,
         max_retries=args.retry,
+        output_format=args.output_format,
+        size=args.size,
+        quality=args.quality,
+        complexity=args.complexity,
+        frame_count=args.frame_count,
+        frame_duration_ms=args.frame_duration_ms,
     )
 
 

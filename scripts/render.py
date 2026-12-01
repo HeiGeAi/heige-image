@@ -2,7 +2,7 @@
 """heige-image 无 key 版式渲染引擎 - Playwright 把 HTML 模板截成 PNG。
 
 这是 MVP+1 的另一条主干，和 gen.py 分工：
-  - gen.py 走 API（gpt-image-2），出插画 / 照片 / 概念图，文字会变形那类不归它。
+  - gen.py 走 API（gpt-image 类模型），出插画 / 照片 / 概念图，文字会变形那类不归它。
   - render.py 走 HTML 截图，零 API、免费、文字逐字精确，出公众号封面 / 信息图 / 金句卡那类版式图。
 
 机制学 guizang（种子 HTML + Playwright file:// 截图），但工程惯例对齐 gen.py：

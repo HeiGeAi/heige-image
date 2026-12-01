@@ -23,7 +23,7 @@ description: |
 - **没指定就推断，别乱选也别反问**。用户没说的维度，设计总监从配套文件（要配图的文章、品牌规范、参考图、同项目已有图）里提取主题、情绪、既有色彩，推断出最合适的设计方案，每个决策带一句理由。
 - **审美有人守门**。设计总监在两道闸口出场：出图前产出《设计方案》，出图后按方案逐项验收。方案先行，规格可复现，改图不漂移。
 
-三条引擎按图类型分：要逐字精确的版式图（封面/信息图/卡片）走无 key 的 HTML 渲染引擎，浏览器截图、免费、文字不崩；要画面叙事的插画概念图走 API 引擎，编译可复现的规格再出图；改已有的图走图生图引擎。
+三条引擎按图类型分：要逐字精确的版式图（封面/信息图/卡片）走无 key 的 HTML 渲染引擎，浏览器截图、免费、文字不崩；要画面叙事的插画概念图走 API 引擎，编译可复现的规格再出图；改已有的图走图生图引擎。API 引擎再加 `--output-format gif` 就能出 2～16 帧的循环小动画（仅 gpt-image-2.6 系列）。
 
 ## 何时触发
 
@@ -116,6 +116,7 @@ description: |
 |--------|------|-----------|------|-----|
 | **版式图（封面/信息图/卡片，文字要逐字精确）** | 文字是主角，标题、术语、副标题一个字都不能错 | **无 key 版式渲染引擎**：选 HTML 模板→填真实数据→Playwright 截图 | `scripts/render.py` | 不要 key，免费 |
 | **插画 / 概念图 / 示意图** | 文字少（≤30%）或纯视觉，靠画面叙事 | **API 插画引擎**：编译英文 prompt 送 gpt-image 类模型 | `scripts/gen.py` | 要 key（自己配 base_url + key，接任意 OpenAI 兼容 API） |
+| **动态 GIF / 动图表情 / 角色小动画** | 要循环动作（挥手、摇晃、漂浮、产品转圈），不是视频 | **API GIF 引擎**：同一个 `gen.py` / `edit.py`，加 `--output-format gif` | `scripts/gen.py` 或 `scripts/edit.py` | 要 key，且模型必须是 `gpt-image-2.6-*` |
 | **图生图 / 改图** | 有原图，要换背景、改元素、多图合成 | **图生图引擎**：打 `/images/edits` 端点 | `scripts/edit.py` | 要 key，同 gen.py |
 
 **为什么这么分**：扩散模型本质画像素，排版不是它的活，文字稍长就拼错、字距乱、中文尤其崩。要精确版式就别交给 API，交给浏览器渲染引擎。要画面叙事的质感就别用 HTML 硬拼，交给扩散模型。两边各干各擅长的。
@@ -220,15 +221,26 @@ pip install -r requirements.txt && playwright install chromium
 |--------|--------|----------|--------|
 | API 基址 | `--base-url` | `HEIGE_IMAGE_BASE_URL` | `https://api.openai.com/v1` |
 | API Key | `--api-key` | `HEIGE_IMAGE_API_KEY` | 无（必填一项） |
-| 模型 | `--model` | `HEIGE_IMAGE_MODEL` | `gpt-image-2` |
+| 模型 | `--model` | `HEIGE_IMAGE_MODEL` | `gpt-image-2.6-sunburst` |
 
 配置文件放 `~/.heige-image/config.json`，内容：
 
 ```json
-{"base_url": "https://api.openai.com/v1", "api_key": "sk-xxx", "model": "gpt-image-2"}
+{"base_url": "https://api.openai.com/v1", "api_key": "sk-xxx", "model": "gpt-image-2.6-sunburst"}
 ```
 
 官方 OpenAI、Azure、各家中转都能接，填自己那把就行。
+
+**模型怎么选（2026-11 核实的官方能力）**：
+
+| 模型 | 定位 | 价格（每百万 token） | 动态 GIF | 备注 |
+|------|------|---------------------|----------|------|
+| `gpt-image-2.6-sunburst` | 细节、多轮编辑一致性优先，**默认** | 图片输入 $8 / 输出 $30 / 缓存 $2；文本输入 $5 / 缓存 $1.25 | 支持 | 质量档 `low`～`max`，支持 `complexity` 与自定义尺寸 |
+| `gpt-image-2.6-flare` | 日常生成、速度优先（低画质最短约 6 秒） | 同 Sunburst | 支持 | 海报 / 商品图版式更稳 |
+| `gpt-image-2.5-sunburst` / `2.5-flare` | 上一代 | 同价 | 不支持 | 支持自定义尺寸与 `xhigh` / `max` 画质 |
+| `gpt-image-2` | 旧模型（原默认） | 同上 | 不支持 | **2027-02-10 下线**，尽早迁移 |
+
+批量（Batch API）价格是标准价的一半；GIF 按整张帧拼图计费，帧数越多越贵。官方速率限制按组织与项目分层、随用量档位自动提升，具体数值在开发者控制台的 Rate limits 页看，不在代码里写死。
 
 > 国内想直接出图、不想自己折腾通道，可以用 gptx.cc 这个渠道，base_url 填 `https://api.gptx.cc/v1` 加上自己的 key 即可，作为推荐选项之一，不写死也不强制。
 
@@ -246,15 +258,59 @@ python3 scripts/gen.py --spec prompts/01-主题.md -ar 16:9
 python3 scripts/gen.py --prompt "完整英文 prompt" -ar 16:9 -o outimage/test.png
 ```
 
+**画质与复杂度（2.5 / 2.6）**
+
+```bash
+# 草稿用 low，正式成图对比 high / xhigh / max
+python3 scripts/gen.py --spec prompts/01-主题.md --quality high
+# complexity 控制模型下笔前规划构图的力度，只影响 2.6；改背景这类局部编辑建议 low
+python3 scripts/gen.py --spec prompts/01-主题.md --complexity medium
+```
+
 **并发批量（一组配图）**
 
 ```bash
 python3 scripts/gen.py --batch tasks.json --workers 2
 ```
 
-`tasks.json` 是数组，每项 `{"prompt": "...", "output": "outimage/xx.png", "aspect_ratio": "16:9"}`。批量张数超 `--max-n`（默认 6）会被成本护栏直接拦。
+`tasks.json` 是数组，每项 `{"prompt": "...", "output": "outimage/xx.png", "aspect_ratio": "16:9"}`，可逐项加 `quality` / `size` / `output_format` / `frame_count` / `frame_duration_ms`。批量张数超 `--max-n`（默认 6）会被成本护栏直接拦；整批参数在发第一个付费请求前全部校验完。
 
-**比例只有三个真实桶**：横→1536×1024、竖→1024×1536、方→1024×1024。写 `21:9` 跟写 `16:9` 出来一样大，比例是构图意图，实际像素看桶。章节图 / 16:9 总结图都走横桶 `-ar 16:9`，小红书插画走竖桶 `-ar 3:4`。
+**尺寸**：默认还是三个桶（横→1536×1024、竖→1024×1536、方→1024×1024），比例参数是构图意图。2.5 / 2.6 可以用 `--size 宽x高` 指定精确像素：宽高都是 16 的倍数，单边 ≤ 3840，长短边比 ≤ 3:1，总像素 655,360～8,294,400。章节图 / 16:9 总结图走横桶 `-ar 16:9`，小红书插画走竖桶 `-ar 3:4`。
+
+---
+
+## 动态 GIF（仅 gpt-image-2.6 系列）
+
+**触发**：用户要「动图 / GIF / 循环小动画 / 角色挥手 / 商品转圈 / 动起来的概念图」，而不是视频。一次最多 16 帧、每帧 20～2000ms，做的是短循环，不是剪辑。
+
+**文生 GIF**：
+
+```bash
+python3 scripts/gen.py \
+  --prompt "A paper lantern sways gently and returns to its starting pose. Smooth seamless loop." \
+  --output-format gif -ar 16:9 --frame-count 9 --frame-duration-ms 200 \
+  -o outimage/lantern.gif
+```
+
+**图生 GIF**（拿一张静图当第一帧参考，让它动起来）：
+
+```bash
+python3 scripts/edit.py \
+  --input outimage/character.png \
+  --prompt "The character gently waves one hand, then returns to the starting pose. Smooth seamless loop." \
+  --output-format gif --frame-count 9 --frame-duration-ms 200 \
+  -o outimage/wave.gif
+```
+
+**参数与默认值**：`--frame-count` 2～16，默认 9；`--frame-duration-ms` 20～2000，默认 200（循环 1.8 秒）。不传 `--size` 时按比例自动推导每帧尺寸，保证整张拼图放得下。
+
+**GIF 尺寸硬规则（官方拼图预算）**：多帧会拼进一张 sheet，2～8 帧按 4×2、9 帧按 3×3、10～12 帧按 4×3、13～16 帧按 4×4 排。整张 sheet 单边 ≤ 3840、总像素 ≤ 8,294,400、长短边比 ≤ 3:1。所以 512×512 能跑 2～16 帧，768×768 最多 12 帧，**1024×1024 连 2 帧都放不下**。脚本在发请求前就按这套规则拦截，不会白烧钱。
+
+**prompt 要写动作和循环**：说清主体、怎么动、回到什么姿态，并加一句 `Smooth seamless loop`。只写静态画面，模型不会自己编动作。
+
+**产物校验**：脚本不只看后缀。解码后逐项核对：GIF87a/89a 容器完整、帧数与请求一致、每帧尺寸与请求一致、每帧时长与 `--frame-duration-ms` 一致、整段像素能被 Pillow 完整解码、20 MiB 上限、无尾随垃圾数据。任何一项不符直接报错，不落盘。
+
+**不做**：GIF 只支持 2.6 系列；2.5 与 gpt-image-2 会本地拦下并提示换模型。GIF 不支持流式、遮罩和自定义压缩，脚本也不提供这些参数。
 
 ---
 
@@ -294,7 +350,7 @@ python3 scripts/edit.py --batch tasks.json --workers 2
 ]
 ```
 
-细节：单图走 multipart 的 `image` 字段，多图走多个 `image[]` 字段；输入支持 jpg/jpeg/png/webp/gif，单张 < 10MB；输出只接受完整 PNG，下载带有界流式读取和重定向，比例三桶规则和 gen.py 相同。
+细节：单图走 multipart 的 `image` 字段，多图走多个 `image[]` 字段；输入支持 jpg/jpeg/png/webp/gif，单张 < 10MB；输出接受完整 PNG，加 `--output-format gif` 时接受完整 GIF（帧数、尺寸、每帧时长逐项校验），下载带有界流式读取和重定向，比例三桶规则和 gen.py 相同。批量任务里同样可以写 `output_format` / `frame_count` / `frame_duration_ms` / `quality` / `complexity` / `size`。
 
 ---
 
@@ -325,8 +381,9 @@ API 引擎烧的是真额度，两道护栏卡死：
 **现在能做（三个脚本都已落地）**：
 
 - **版式图（无 key 引擎，`render.py`）**：公众号封面、信息图、卡片这类文字要逐字精确的图。HTML/CSS 焊死版面，Playwright 截图，免费、不烧额度、中文一个像素不差。配色由设计方案定，模板留了 custom 色板位。
-- **插画图（API 引擎，`gen.py`）**：插画、概念图、示意图。设计总监五步全程在岗，规格文件可复现可改单变量，画风按需求走，不锁任何一种。
+- **插画图（API 引擎，`gen.py`）**：插画、概念图、示意图。设计总监五步全程在岗，规格文件可复现可改单变量，画风按需求走，不锁任何一种。2.5 / 2.6 支持 `--size` 精确像素、`--quality` 到 `max`、`--complexity` 规划构图。
 - **图生图（API 引擎，`edit.py`）**：单图编辑（换背景、改元素）和多图合成（图1基底 + 图2人脸/风格参考），批量并发同 gen.py。
+- **动态 GIF（API 引擎，`gen.py` / `edit.py`）**：2～16 帧、每帧 20～2000ms 的循环小动画，文生和图生都支持，只限 `gpt-image-2.6-*` 模型。
 
 **各自需要什么**：
 
@@ -336,7 +393,9 @@ API 引擎烧的是真额度，两道护栏卡死：
 **还是不做**：
 
 - **API 引擎的图里文字别指望写对**，压在 30% 以内且默认可能拼错。要可读正确的文字走版式引擎那条。
-- **API 引擎尺寸只有三种**，别信脚本里那十种比例，全映射到方/横/竖三个桶。要真正超宽幅/精确画幅 API 做不到，版式引擎可以在 CSS 里焊任意尺寸。
+- **API 引擎默认尺寸只有三种**，十种比例默认映射到方/横/竖三个桶。2.5 / 2.6 可用 `--size` 精确到像素，但仍受 16 倍数、单边 ≤ 3840、总像素 655,360～8,294,400 的限制；要真正任意画幅，版式引擎可以在 CSS 里焊任意尺寸。
+- **GIF 是短循环不是视频**：最多 16 帧、单次 20～2000ms/帧，没有音轨、转场和多镜头叙事。要长视频 / 剪辑走视频出片流程。
+- **GIF 只认 2.6 模型**：2.5 和 gpt-image-2 会在本地被拦，提示换模型，不会静默出静态图。
 - **复杂插画质感别用版式引擎硬拼**，HTML 截图只到「简约版式 + 精确文字」这层，画面叙事交给 API 引擎。
 - **设计总监不越权**。用户明示的需求永远优先，设计总监只在用户没说的地方补专业判断，禁止拿「更好看」推翻用户要求。
 

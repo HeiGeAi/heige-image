@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-2.0.1-0F766E)
+![Version](https://img.shields.io/badge/version-2.1.0-0F766E)
 ![Claude Skill](https://img.shields.io/badge/Claude-Skill-F6ECE4)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -22,7 +22,8 @@ heige-image 是一个中文设计生图 skill，给 Claude Code 这类 agent 用
 
 - ✅ **用户需求最大**：点名的画风、配色、场景、比例一律照办，设计总监只补缺口，无权改判。
 - ✅ **没指定就推断**：设计总监从配套文件（要配图的文章、品牌规范、参考图、同系列已有图）提取主题、情绪、既有色彩，产出一份每项带理由的《设计方案》，缺维度也不反问。
-- ✅ **按图类型路由引擎**：文字要逐字精确的版式图（封面/信息图/卡片）走免费 HTML 渲染，浏览器截图、零 API、中文一个像素不差；画面叙事的插画概念图走 API 引擎；改已有的图走图生图引擎。
+- ✅ **按图类型路由引擎**：文字要逐字精确的版式图（封面/信息图/卡片）走免费 HTML 渲染，浏览器截图、零 API、中文一个像素不差；画面叙事的插画概念图走 API 引擎；改已有的图走图生图引擎；要循环动作的小动画走 GIF 引擎。
+- ✅ **新模型与新格式**：默认 `gpt-image-2.6-sunburst`，支持 `gpt-image-2.6-flare`、`gpt-image-2.5-*`；2.5 / 2.6 可指定精确像素与 `low`～`max` 画质，2.6 还能输出动态 GIF。
 - ✅ **风格库当货架**：十个风格词条（软萌 3D、扁平插画、等距 2.5D、水彩、编辑简约、胶片写实、复古印刷、暗色科技、水墨、像素）备好 prompt 词汇和禁忌项，设计总监按需选用，用户点名库外风格也照做。
 - ✅ **规格文件可复现**：每张走 API 引擎的图先落 `prompts/NN-主题.md` 记下 brief、设计方案、最终 prompt、invariant 清单，改图只动单变量，其余逐条锁死不漂移；版式图的真相落在填好的 HTML 里。
 
@@ -74,15 +75,17 @@ pip install -r requirements.txt
 |--------|--------|----------|--------|
 | API 基址 | `--base-url` | `HEIGE_IMAGE_BASE_URL` | `https://api.openai.com/v1` |
 | API Key | `--api-key` | `HEIGE_IMAGE_API_KEY` | 无，必填一项 |
-| 模型 | `--model` | `HEIGE_IMAGE_MODEL` | `gpt-image-2` |
+| 模型 | `--model` | `HEIGE_IMAGE_MODEL` | `gpt-image-2.6-sunburst` |
 
 最省心的是写一个配置文件 `~/.heige-image/config.json`：
 
 ```json
-{"base_url": "https://api.openai.com/v1", "api_key": "sk-xxx", "model": "gpt-image-2"}
+{"base_url": "https://api.openai.com/v1", "api_key": "sk-xxx", "model": "gpt-image-2.6-sunburst"}
 ```
 
 接 OpenAI 官方就用上面这份，base_url 换成你的中转地址就接中转，模型名按你渠道实际支持的填。
+
+模型怎么选：`gpt-image-2.6-sunburst` 细节和多轮编辑一致性最好，是默认；`gpt-image-2.6-flare` 速度更快，适合日常和高频迭代；两个模型同价（图片输入 $8 / 输出 $30 每百万 token，文本输入 $5）。`gpt-image-2` 将于 2027-02-10 下线，动态 GIF 只有 2.6 系列支持。
 
 > 国内想直接出图、不想自己折腾通道，可以用 gptx.cc 这个渠道作为推荐选项之一。它是 OpenAI 兼容接口，base_url 填 `https://api.gptx.cc/v1`，加上你自己的 key 即可。这只是推荐，不写死也不强制，你完全可以换成任意官方或中转渠道。
 
@@ -124,9 +127,30 @@ python3 scripts/gen.py --prompt "完整英文 prompt" -ar 16:9 -o outimage/test.
 python3 scripts/gen.py --batch tasks.json --workers 2
 ```
 
-比例只有三个真实桶：横→1536×1024、竖→1024×1536、方→1024×1024，比例参数是构图意图不是像素。
+默认比例是三个真实桶：横→1536×1024、竖→1024×1536、方→1024×1024，比例参数是构图意图不是像素。gpt-image-2.5 / 2.6 还可以用 `--size 宽x高` 指定精确像素（16 的倍数、单边 ≤ 3840、总像素 655,360～8,294,400），`--quality` 支持到 `max`，`--complexity` 控制下笔前的构图规划（仅 2.6）。
 
-API 返回值只接受完整 PNG。下载按 20 MiB 上限流式读取，Content-Type、PNG 结构、CRC、扫描行过滤器、完整像素解码和输出路径全部校验后才原子落盘。使用 Python 3.11+ 安装 requirements.txt 中的 Pillow 解码器；缺少解码器时在请求前报错。输出限静态非隔行 PNG，最多 3200 万像素、128 MiB 解压扫描行数据；JPEG、WebP、GIF 和动画 PNG 不作为输出接受。无效响应或写入失败保留已有成片。
+**动态 GIF（循环小动画，走 API 引擎，仅 gpt-image-2.6 系列）**
+
+写清主体、动作和回到起始姿态，加一句 `Smooth seamless loop`：
+
+```bash
+python3 scripts/gen.py \
+  --prompt "A paper lantern sways gently and returns to its starting pose. Smooth seamless loop." \
+  --output-format gif -ar 16:9 --frame-count 9 --frame-duration-ms 200 \
+  -o outimage/lantern.gif
+```
+
+拿一张静图当参考让它动起来，用 `edit.py` 加同样的参数：
+
+```bash
+python3 scripts/edit.py --input outimage/character.png \
+  --prompt "The character gently waves one hand, then returns to the starting pose. Smooth seamless loop." \
+  --output-format gif --frame-count 9 --frame-duration-ms 200 -o outimage/wave.gif
+```
+
+帧数 2～16（默认 9），每帧 20～2000ms（默认 200，即 9 帧循环 1.8 秒）。GIF 的多帧会拼进一张 sheet：512×512 支持 2～16 帧，768×768 最多 12 帧，1024×1024 连 2 帧都放不下；不传 `--size` 时脚本按比例自动推导安全帧尺寸，并在请求前拦截放不下的组合。
+
+**产物校验。** PNG 与 GIF 都只在完整校验后原子落盘：20 MiB 上限、Content-Type 匹配、容器结构、完整像素解码、输出路径。GIF 额外核对帧数、每帧尺寸、每帧时长与请求一致，容器必须有 trailer 且无尾随数据。使用 Python 3.11+ 安装 requirements.txt 中的 Pillow 解码器；缺少解码器时在请求前报错。PNG 限静态非隔行，最多 3200 万像素、128 MiB 解压扫描行数据；动画 PNG 不作为输出接受。无效响应或写入失败保留已有成片。
 
 **图生图 / 图片编辑（改已有的图，走 API 引擎）**
 
@@ -156,13 +180,16 @@ Three engines, routed by image type rather than by API key:
 - **Layout images** (covers, infographics, cards where text must be pixel-perfect) go through a free, zero-API HTML rendering engine (`scripts/render.py`). HTML and CSS weld the text onto the page, Playwright screenshots it. Templates ship with named accent palettes plus a `custom` block where the design plan's palette drops in.
 - **Illustrations and concept art** (visual storytelling, little text) go through the API engine (`scripts/gen.py`), which compiles the design plan into a reproducible English prompt spec. A style library (`references/style-library.md`) provides vocabulary for ten styles — clay 3D, flat vector, isometric, watercolor, editorial minimal, film photo, risograph, dark tech, ink wash, pixel art — and the director picks or combines per task; user-named styles outside the library are honored too.
 - **Image editing** (`scripts/edit.py`) hits the `/images/edits` endpoint: single-image edits, plus multi-image input by repeating `--input` (first image is the base, later ones are face/style references). Batch JSON accepts a string or an array in the `input` field.
+- **Animated GIF** (a looping micro-animation, not video) is produced by either `gen.py` or `edit.py` with `--output-format gif`, on `gpt-image-2.6-sunburst` or `gpt-image-2.6-flare` only. Frame count is 2～16 (default 9), frame duration 20～2000 ms (default 200), and the prompt should describe the motion and a seamless loop. Frames are packed onto one sheet, so 512×512 supports all 2～16 frames, 768×768 up to 12, and 1024×1024 cannot fit even two; the script derives a safe frame size and rejects impossible combinations before any paid request.
 
 After generation the design director reviews the output against the plan (palette, style, scene, text level) plus an anti-AI-look checklist, with at most one redo round as a cost guardrail.
+
+**Models.** The default is `gpt-image-2.6-sunburst` (detail and edit consistency); `gpt-image-2.6-flare` trades some polish for speed. Both cost the same ($8 per million image input tokens, $30 per million image output tokens, $5 per million text input tokens). `gpt-image-2.5-*` adds custom sizes and the `xhigh`/`max` quality tiers but no GIF; `gpt-image-2` is scheduled for shutdown on 2027-02-10. Output is validated byte-for-byte before an atomic write: complete PNG structure or GIF container, exact frame count/size/duration, full Pillow decode, and a 20 MiB cap.
 
 **The API engine is provider-agnostic.** You configure `base_url` + `api_key` + `model` yourself (CLI > env var > config file > default). Works with OpenAI official, Azure, or any compatible relay. Config file at `~/.heige-image/config.json`:
 
 ```json
-{"base_url": "https://api.openai.com/v1", "api_key": "sk-xxx", "model": "gpt-image-2"}
+{"base_url": "https://api.openai.com/v1", "api_key": "sk-xxx", "model": "gpt-image-2.6-sunburst"}
 ```
 
 If you are in mainland China and want to generate without setting up your own channel, gptx.cc is one recommended option (OpenAI-compatible, set `base_url` to `https://api.gptx.cc/v1` plus your own key). It is a suggestion, not hardcoded or required.

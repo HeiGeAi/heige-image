@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.1.0
+
+### Added
+
+- 默认模型升级为 `gpt-image-2.6-sunburst`，新增 `gpt-image-2.6-flare`、`gpt-image-2.5-sunburst` / `2.5-flare` 能力识别（`scripts/model_profiles.py`）。已知模型不支持的能力在发请求前拦截，未知中转别名照旧放行。
+- 动态 GIF 输出：`gen.py` / `edit.py` 新增 `--output-format gif`、`--frame-count`（2～16，默认 9）、`--frame-duration-ms`（20～2000，默认 200）。仅 `gpt-image-2.6-*` 支持，文生与图生两条路都通。
+- GIF 帧尺寸按官方拼图预算自动推导：512×512 支持 2～16 帧，768×768 最多 12 帧，1024×1024 放不下；脚本在付费请求前拦截超限组合。
+- 新增 `--size WxH` 自定义像素尺寸（2.5 / 2.6）、`--quality low|medium|high|xhigh|max|auto`、`--complexity low|medium|high`（仅 2.6）。
+- 批量任务支持逐项 `output_format` / `frame_count` / `frame_duration_ms` / `quality` / `complexity` / `size`，整批参数在首个付费请求前校验完。
+
+### Changed
+
+- 输出产物不再限 PNG：新增完整 GIF 容器校验（GIF87a/89a、帧数、每帧尺寸、每帧时长、trailer、无尾随数据、Pillow 全帧解码），输出扩展名按格式校验。
+- 合并本机正本 `references/style-library.md` 中远端缺失的两节：0 问问黑哥官方品牌画风、11 小红书手账风。
+
 ## 2.0.1
 
 ### Fixed

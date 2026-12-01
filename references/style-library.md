@@ -17,6 +17,16 @@
 
 ## 词条
 
+### 0. 问问黑哥官方品牌画风（治愈日漫条漫 / heige-cozy-manga · 2026-09 升级）
+
+- **一句话定位**：高精日系治愈分镜条漫与生活插画，新海诚/吉卜力式细腻温暖光影，带萌系 Q 版人设与手绘气泡/独白便签。
+- **适用场景**：**黑哥所有文章配图、封面图、IP 形象出镜、科技与生活日常、大模型拟人插画的官方唯一默认风格。**
+- **prompt 词汇**：`High-detail slice-of-life anime manga style, Makoto Shinkai and Studio Ghibli inspired aesthetic, warm cinematic lighting, cozy atmosphere, crisp anime line art, rich everyday textures, expressive chibi characters.`
+  - **角色核心视觉锤（黑哥 Blake）**：`Cute chibi Asian anime boy Blake with messy black hair, thick black-rimmed glasses, wearing a black cap with a white minimalist outline bunny logo, and a black hoodie with the same white bunny logo on chest, grey sneakers.`
+  - **多格条漫与文字组件**：`Vertical 2-panel / 3-panel anime comic strip, hand-drawn speech bubbles, warm cream paper sentiment label box at bottom.`
+- **配色倾向**：暖色调为主，金色阳光、暖木色桌椅、室内暖光台灯与清透蓝绿外景相得益彰。
+- **禁忌项**：`no paper collage, no western realistic 3D, no generic AI plastic face, no neon cyberpunk clutter, no flat geometric minimalism.`
+
 ### 1. 软萌 3D（粘土 / 软胶质感）
 
 - **一句话定位**：手工捏制的哑光立体质感，圆润治愈，看着想摸一下。
@@ -97,6 +107,14 @@
 - **配色倾向**：8 到 16 色的受限色板，对比明快。
 - **禁忌项**：`no anti-aliasing blur, no mixed resolutions.` 像素颗粒大小必须统一。
 
+### 11. 小红书手账风（journal / 手账拼贴）
+
+- **一句话定位**：暖纸底加手写体中文加和纸胶带便签卡，像认真博主的知识笔记，讲解力最强。
+- **适用场景**：知识讲解图、教程笔记、避坑清单、要把流程或对比讲清楚的场合。**中文多字讲解图的首选**：gpt-image 2.5 / 2.6 级模型对逐字指定的中文短句渲染可靠（2026-08-22 HeiGeAi/jd 仓库三张实战，一次出图零崩字）。三条操作纪律：单图总字数压 90 字以内、每句压短、全部文字按分区（Zone 1/2/3）逐字写进 prompt 并加一句 `Render the following Chinese text exactly as written, character by character`。
+- **prompt 词汇**：`Xiaohongshu journal note style, hand-drawn scrapbook aesthetic, warm cream paper texture background, neat handwritten Chinese text in black ink, marker doodles, washi tape strips, sticky note cards, highlighter strokes, hand-drawn arrows stars and checkmarks, playful but tidy vertical notebook page layout.`
+- **配色倾向**：暖纸底（奶油米白）加墨色手写体，主色跟品牌走，和纸胶带粉做点缀，整体不超 4 个可见色系。
+- **禁忌项**：`no photorealism, no 3D render, no glossy plastic, no watermark, no signature, no dense paragraph walls, no clutter, no garbled or misspelled characters.` 段落墙一上必崩字，装饰一多就变素材拼盘。
+
 ---
 
 ## 快查表（载体 + 情绪 → 候选风格）
@@ -109,7 +127,7 @@
 | 治愈亲和 | 编辑杂志简约（暖色板） | 软萌 3D / 水彩手绘 | 水彩手绘 |
 | 真实可信 | 编辑杂志简约 | 胶片写实 | 胶片写实 |
 | 态度锐利 | 编辑杂志简约（高对比色板） | 复古印刷 | 复古印刷 |
-| 轻松诙谐 | 编辑杂志简约 | 扁平插画 / 像素风 | 像素风 |
+| 轻松诙谐 | 编辑杂志简约 | 扁平插画 / 像素风 / 小红书手账风（讲解图首选） | 像素风 |
 | 东方意境 | 编辑杂志简约（留白加倍） | 水墨国风 | 水墨国风 |
 
 版式引擎那列全是编辑杂志简约，原因写在 SKILL.md 任务路由：逐字精确的文字活只有 HTML 渲染稳，风格差异靠色板和排版参数体现，配色由设计方案定。
