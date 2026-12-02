@@ -48,6 +48,7 @@ API 通用化设计（与 gen.py 完全一致的配置约定）：
 
     # 并发批量编辑（batch JSON 里 input 接受字符串或数组）
     python edit.py --batch tasks.json [--workers 2] [--retry 3]
+        [--retry-jitter 0.5] [--batch-cooldown 60] [--batch-failure-threshold 0.5] [--max-rounds 2]
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ import io
 import json
 import mimetypes
 import os
+import random
 import sys
 import threading
 import time
@@ -159,7 +161,29 @@ MAX_IMAGE_SIZE_MB = 10
 TIMEOUT_SECONDS = 600
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
+# 单任务指数退避的封顶秒数；重试抖动最多在此基础上再加 50%，总等待仍不超过这个值
+RETRY_MAX_DELAY_SECONDS = 60
+# 单任务重试抖动比例：在指数退避上叠加 0～该比例的随机等待，打散多线程同时重试的尖峰
+DEFAULT_RETRY_JITTER = 0.5
+# 批级重跑：失败比例超过阈值才开下一轮，轮与轮之间先冷却，轮数到顶就停
+DEFAULT_BATCH_COOLDOWN_SECONDS = 60
+DEFAULT_BATCH_FAILURE_THRESHOLD = 0.5
+DEFAULT_BATCH_MAX_ROUNDS = 2
+
 _print_lock = threading.Lock()
+
+
+def _retry_delay(attempt: int, jitter_ratio: float = DEFAULT_RETRY_JITTER) -> float:
+    """第 attempt 次重试的等待秒数。
+
+    指数退避（2、4、8……封顶 60s）上叠加 0～jitter_ratio 比例的随机抖动，
+    避免批量并发时多个线程同一秒撞回上游。总等待仍以 RETRY_MAX_DELAY_SECONDS 封顶。
+    """
+    base = min(2 ** attempt, RETRY_MAX_DELAY_SECONDS)
+    if jitter_ratio <= 0:
+        return float(base)
+    delay = base + random.uniform(0, base * jitter_ratio)
+    return min(delay, float(RETRY_MAX_DELAY_SECONDS))
 
 
 def _safe_print(msg, *, file=None):
@@ -339,6 +363,7 @@ def _edit_core(
     complexity: str | None = None,
     frame_count: int | None = None,
     frame_duration_ms: int | None = None,
+    retry_jitter: float = DEFAULT_RETRY_JITTER,
 ) -> dict:
     tag = f"[heige-image 编辑{' ' + task_label if task_label else ''}]"
     try:
@@ -413,8 +438,9 @@ def _edit_core(
 
     for attempt in range(max_retries + 1):
         if attempt > 0:
-            delay = min(2 ** attempt, 60)
-            _safe_print(f"{tag} 第 {attempt}/{max_retries} 次重试，等待 {delay}s ...")
+            # 指数退避 + 随机抖动，封顶 60s
+            delay = _retry_delay(attempt, retry_jitter)
+            _safe_print(f"{tag} 第 {attempt}/{max_retries} 次重试，等待 {delay:.1f}s ...")
             time.sleep(delay)
 
         _safe_print(f"{tag} 发送请求 (attempt {attempt + 1})")
@@ -529,6 +555,7 @@ def edit(
     complexity: str | None = None,
     frame_count: int | None = None,
     frame_duration_ms: int | None = None,
+    retry_jitter: float = DEFAULT_RETRY_JITTER,
 ) -> str:
     result = _edit_core(
         input_image=input_image,
@@ -545,6 +572,7 @@ def edit(
         complexity=complexity,
         frame_count=frame_count,
         frame_duration_ms=frame_duration_ms,
+        retry_jitter=retry_jitter,
     )
     if not result["success"]:
         print(f"错误: {result['error']}", file=sys.stderr)
@@ -570,6 +598,10 @@ def edit_batch(
     complexity: str | None = None,
     frame_count: int | None = None,
     frame_duration_ms: int | None = None,
+    retry_jitter: float = DEFAULT_RETRY_JITTER,
+    batch_cooldown: int = DEFAULT_BATCH_COOLDOWN_SECONDS,
+    batch_failure_threshold: float = DEFAULT_BATCH_FAILURE_THRESHOLD,
+    max_rounds: int = DEFAULT_BATCH_MAX_ROUNDS,
 ) -> list:
     try:
         tasks = preflight_batch_outputs(tasks, default_output_format=output_format)
@@ -598,8 +630,13 @@ def edit_batch(
     if workers <= 0:
         workers = min(num_tasks, 2)
     workers = max(1, min(workers, num_tasks))
+    max_rounds = max(1, max_rounds)
 
-    print(f"[heige-image 批量编辑] 共 {num_tasks} 个任务，并发数: {workers}")
+    print(
+        f"[heige-image 批量编辑] 共 {num_tasks} 个任务，并发数: {workers}，"
+        f"最多 {max_rounds} 轮（失败比例 > {batch_failure_threshold:.0%} 才开下一轮，"
+        f"冷却 {batch_cooldown}s）"
+    )
 
     t_start = time.time()
     results = [None] * num_tasks
@@ -621,28 +658,72 @@ def edit_batch(
             complexity=task.get("complexity", complexity),
             frame_count=task.get("frame_count", frame_count),
             frame_duration_ms=task.get("frame_duration_ms", frame_duration_ms),
+            retry_jitter=retry_jitter,
         )
         result["index"] = index
         return index, result
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(_run_task, i, t): i
-            for i, t in enumerate(tasks)
-        }
-        for future in as_completed(futures):
-            idx = futures[future]
-            try:
-                _, result = future.result()
-            except Exception as exc:
-                result = {"success": False, "index": idx, "error": f"任务异常: {exc}"}
-            results[idx] = result
-            status = "OK" if result["success"] else "FAIL"
-            _safe_print(f"[heige-image 批量编辑] 任务 #{idx + 1} {status}")
+    # 每轮只跑上一轮失败的任务；成功的不再重复请求，避免白烧额度。
+    pending = list(range(num_tasks))
+    rounds_used = 0
+    for round_index in range(1, max_rounds + 1):
+        if round_index > 1:
+            _safe_print(
+                f"[heige-image 批量编辑] 第 {round_index}/{max_rounds} 轮："
+                f"冷却 {batch_cooldown}s 后重跑 {len(pending)} 个失败任务 ..."
+            )
+            if batch_cooldown > 0:
+                time.sleep(batch_cooldown)
+
+        rounds_used = round_index
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(_run_task, i, tasks[i]): i
+                for i in pending
+            }
+            for future in as_completed(futures):
+                idx = futures[future]
+                try:
+                    _, result = future.result()
+                except Exception as exc:
+                    result = {"success": False, "index": idx, "error": f"任务异常: {exc}"}
+                results[idx] = result
+                status = "OK" if result["success"] else "FAIL"
+                _safe_print(f"[heige-image 批量编辑] 任务 #{idx + 1} {status}")
+
+        failed = [i for i in pending if not results[i]["success"]]
+        if not failed:
+            break
+
+        # 失败比例按整批算：少量任务偶发失败交给单任务重试兜底，不再整批回头砸上游。
+        failed_ratio = len(failed) / num_tasks
+        _safe_print(
+            f"[heige-image 批量编辑] 第 {round_index}/{max_rounds} 轮失败 "
+            f"{len(failed)}/{num_tasks}（{failed_ratio:.0%}）"
+        )
+        if failed_ratio <= batch_failure_threshold:
+            break
+        if round_index >= max_rounds:
+            _safe_print(
+                f"[heige-image 批量编辑] 已达批级重跑上限 {max_rounds} 轮，停止重跑；"
+                f"仍有 {len(failed)} 个任务失败",
+                file=sys.stderr,
+            )
+            for idx in failed:
+                results[idx]["batch_rounds"] = round_index
+                results[idx]["error"] = (
+                    f"{results[idx].get('error', '')}"
+                    f"（批级重跑已达上限 {max_rounds} 轮）"
+                )
+            break
+        pending = failed
 
     t_total = time.time() - t_start
     ok = sum(1 for r in results if r and r["success"])
-    print(f"\n[heige-image 批量编辑] 全部完成: {ok}/{num_tasks} 成功，总耗时 {t_total:.1f}s")
+    print(
+        f"\n[heige-image 批量编辑] 全部完成: {ok}/{num_tasks} 成功，"
+        f"共 {rounds_used} 轮，总耗时 {t_total:.1f}s"
+    )
 
     return results
 
@@ -726,12 +807,38 @@ def main():
         help="每个任务的最大重试次数（默认: 3）",
     )
 
+    parser.add_argument(
+        "--retry-jitter", type=float, default=DEFAULT_RETRY_JITTER, metavar="0-0.5",
+        help="每次重试在指数退避上叠加 0～50%% 的随机抖动，打散并发重试尖峰（默认: %(default)s，0 关闭）",
+    )
+    parser.add_argument(
+        "--batch-cooldown", type=int, default=DEFAULT_BATCH_COOLDOWN_SECONDS, metavar="SECONDS",
+        help="批级重跑前的冷却秒数，给上游喘息时间（默认: %(default)s，0 关闭冷却）",
+    )
+    parser.add_argument(
+        "--batch-failure-threshold", type=float, default=DEFAULT_BATCH_FAILURE_THRESHOLD,
+        metavar="0-1",
+        help="单轮失败比例超过该值才开下一轮批级重跑（默认: %(default)s，范围 0～1）",
+    )
+    parser.add_argument(
+        "--max-rounds", type=int, default=DEFAULT_BATCH_MAX_ROUNDS, metavar="N",
+        help="一批任务最多跑几轮（含首轮），到顶停止重跑并报错（默认: %(default)s）",
+    )
+
     args = parser.parse_args()
 
     if args.batch and (args.input or args.prompt):
         parser.error("--batch 和 --input/--prompt 不能同时使用")
     if not args.batch and (not args.input or not args.prompt):
         parser.error("单图模式必须同时指定 --input 和 --prompt，或使用 --batch 批量模式")
+    if not 0 <= args.retry_jitter <= 0.5:
+        parser.error("--retry-jitter 必须在 0 到 0.5 之间")
+    if args.batch_cooldown < 0:
+        parser.error("--batch-cooldown 不能为负数")
+    if not 0 <= args.batch_failure_threshold <= 1:
+        parser.error("--batch-failure-threshold 必须在 0 到 1 之间")
+    if args.max_rounds < 1:
+        parser.error("--max-rounds 必须不小于 1")
 
     # 配置文件读一次复用
     config = _load_config()
@@ -805,6 +912,10 @@ def main():
             complexity=args.complexity,
             frame_count=args.frame_count,
             frame_duration_ms=args.frame_duration_ms,
+            retry_jitter=args.retry_jitter,
+            batch_cooldown=args.batch_cooldown,
+            batch_failure_threshold=args.batch_failure_threshold,
+            max_rounds=args.max_rounds,
         )
 
         print("\n" + json.dumps(results, indent=2, ensure_ascii=False))
@@ -827,6 +938,7 @@ def main():
             complexity=args.complexity,
             frame_count=args.frame_count,
             frame_duration_ms=args.frame_duration_ms,
+            retry_jitter=args.retry_jitter,
         )
 
 

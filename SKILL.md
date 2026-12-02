@@ -275,6 +275,8 @@ python3 scripts/gen.py --batch tasks.json --workers 2
 
 `tasks.json` 是数组，每项 `{"prompt": "...", "output": "outimage/xx.png", "aspect_ratio": "16:9"}`，可逐项加 `quality` / `size` / `output_format` / `frame_count` / `frame_duration_ms`。批量张数超 `--max-n`（默认 6）会被成本护栏直接拦；整批参数在发第一个付费请求前全部校验完。
 
+**失败退避与批级冷却**：单任务重试在指数退避上叠加 `--retry-jitter`（默认 0.5，即 0～50% 随机抖动，范围 0～0.5，0 关闭）。单轮失败比例超过 `--batch-failure-threshold`（默认 0.5，范围 0～1，严格大于才触发）时，先冷却 `--batch-cooldown` 秒（默认 60，0 关闭）再重跑，且只重跑上一轮失败的任务；`--max-rounds`（默认 2，含首轮）到顶就停止重跑，剩余失败任务在结果里带“批级重跑已达上限”错误。默认口径是一轮冷却加一轮重跑，替代人工换批次号（tasks_r2/r3/r4）整批重跑。
+
 **尺寸**：默认还是三个桶（横→1536×1024、竖→1024×1536、方→1024×1024），比例参数是构图意图。2.5 / 2.6 可以用 `--size 宽x高` 指定精确像素：宽高都是 16 的倍数，单边 ≤ 3840，长短边比 ≤ 3:1，总像素 655,360～8,294,400。章节图 / 16:9 总结图走横桶 `-ar 16:9`，小红书插画走竖桶 `-ar 3:4`。
 
 ---
@@ -350,7 +352,7 @@ python3 scripts/edit.py --batch tasks.json --workers 2
 ]
 ```
 
-细节：单图走 multipart 的 `image` 字段，多图走多个 `image[]` 字段；输入支持 jpg/jpeg/png/webp/gif，单张 < 10MB；输出接受完整 PNG，加 `--output-format gif` 时接受完整 GIF（帧数、尺寸、每帧时长逐项校验），下载带有界流式读取和重定向，比例三桶规则和 gen.py 相同。批量任务里同样可以写 `output_format` / `frame_count` / `frame_duration_ms` / `quality` / `complexity` / `size`。
+细节：单图走 multipart 的 `image` 字段，多图走多个 `image[]` 字段；输入支持 jpg/jpeg/png/webp/gif，单张 < 10MB；输出接受完整 PNG，加 `--output-format gif` 时接受完整 GIF（帧数、尺寸、每帧时长逐项校验），下载带有界流式读取和重定向，比例三桶规则和 gen.py 相同。批量任务里同样可以写 `output_format` / `frame_count` / `frame_duration_ms` / `quality` / `complexity` / `size`。失败退避与批级冷却参数和 gen.py 完全一致：`--retry-jitter` / `--batch-cooldown` / `--batch-failure-threshold` / `--max-rounds`。
 
 ---
 
