@@ -127,6 +127,17 @@ python3 scripts/gen.py --prompt "完整英文 prompt" -ar 16:9 -o outimage/test.
 python3 scripts/gen.py --batch tasks.json --workers 2
 ```
 
+**失败退避与批级冷却。** 单任务重试在指数退避（2、4、8……封顶 60 秒）上叠加 0～50% 随机抖动，避免并发线程同时重试形成尖峰。整批失败比例超过阈值时，脚本不再立刻回头砸上游，而是冷却后只重跑上一轮失败的任务；轮数到顶就停止并在结果里报错，不再靠人工换批次号整批重跑。
+
+| 参数 | 默认值 | 作用 |
+|------|--------|------|
+| `--retry-jitter` | `0.5` | 单任务重试叠加 0～50% 随机抖动，范围 0～0.5，0 关闭 |
+| `--batch-cooldown` | `60` | 批级重跑前的冷却秒数，0 关闭冷却 |
+| `--batch-failure-threshold` | `0.5` | 单轮失败比例超过该值才开下一轮，范围 0～1 |
+| `--max-rounds` | `2` | 一批任务最多跑几轮（含首轮），到顶停止重跑并报错 |
+
+默认口径是一轮冷却加一轮重跑：首轮失败比例超过 50% 才冷却 60 秒重跑，最多两轮。想更保守可以用 `--max-rounds 1` 关掉批级重跑，或调高 `--batch-failure-threshold`。
+
 默认比例是三个真实桶：横→1536×1024、竖→1024×1536、方→1024×1024，比例参数是构图意图不是像素。gpt-image-2.5 / 2.6 还可以用 `--size 宽x高` 指定精确像素（16 的倍数、单边 ≤ 3840、总像素 655,360～8,294,400），`--quality` 支持到 `max`，`--complexity` 控制下笔前的构图规划（仅 2.6）。
 
 **动态 GIF（循环小动画，走 API 引擎，仅 gpt-image-2.6 系列）**
@@ -167,7 +178,7 @@ python3 scripts/edit.py --input scene.jpg --input face.jpg \
   --prompt "以图1为场景基底，把图2的人物自然融入画面" -ar 16:9 -o outimage/merged.png
 ```
 
-批量模式和 gen.py 同款 `--batch tasks.json`，任务里的 `input` 字段接受字符串（单图）或数组（多图）。配置三项（base_url / api_key / model）与 gen.py 完全一致。
+批量模式和 gen.py 同款 `--batch tasks.json`，任务里的 `input` 字段接受字符串（单图）或数组（多图）。配置三项（base_url / api_key / model）与 gen.py 完全一致；失败退避与批级冷却参数也一致（`--retry-jitter` / `--batch-cooldown` / `--batch-failure-threshold` / `--max-rounds`）。
 
 ---
 
@@ -185,6 +196,8 @@ Three engines, routed by image type rather than by API key:
 After generation the design director reviews the output against the plan (palette, style, scene, text level) plus an anti-AI-look checklist, with at most one redo round as a cost guardrail.
 
 **Models.** The default is `gpt-image-2.6-sunburst` (detail and edit consistency); `gpt-image-2.6-flare` trades some polish for speed. Both cost the same ($8 per million image input tokens, $30 per million image output tokens, $5 per million text input tokens). `gpt-image-2.5-*` adds custom sizes and the `xhigh`/`max` quality tiers but no GIF; `gpt-image-2` is scheduled for shutdown on 2027-02-10. Output is validated byte-for-byte before an atomic write: complete PNG structure or GIF container, exact frame count/size/duration, full Pillow decode, and a 20 MiB cap.
+
+**Retry backoff and batch cooldown.** Per-task retries add 0% to 50% jitter on top of the exponential backoff. When a batch round's failure ratio exceeds `--batch-failure-threshold` (default 0.5), the script waits `--batch-cooldown` seconds (default 60) and reruns only the failed tasks, up to `--max-rounds` (default 2, counting the first round). At the cap it stops and reports the remaining failures instead of hammering the provider.
 
 **The API engine is provider-agnostic.** You configure `base_url` + `api_key` + `model` yourself (CLI > env var > config file > default). Works with OpenAI official, Azure, or any compatible relay. Config file at `~/.heige-image/config.json`:
 
