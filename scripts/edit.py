@@ -78,6 +78,11 @@ try:
         ImageResponseError,
         OutputPathError,
         atomic_write_image,
+        output_failure,
+        unknown_outcome,
+        RETRYABLE_STATUS_CODES,
+        UNCERTAIN_STATUS_CODES,
+        retry_output_io,
         decode_base64_image,
         download_image_bytes,
         extract_image_result,
@@ -93,6 +98,11 @@ except ImportError:
         ImageResponseError,
         OutputPathError,
         atomic_write_image,
+        output_failure,
+        unknown_outcome,
+        RETRYABLE_STATUS_CODES,
+        UNCERTAIN_STATUS_CODES,
+        retry_output_io,
         decode_base64_image,
         download_image_bytes,
         extract_image_result,
@@ -159,13 +169,11 @@ ASPECT_SIZE_MAP = {
 SUPPORTED_IMAGE_FORMATS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 MAX_IMAGE_SIZE_MB = 10
 TIMEOUT_SECONDS = 600
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-
 # 单任务指数退避的封顶秒数；重试抖动最多在此基础上再加 50%，总等待仍不超过这个值
 RETRY_MAX_DELAY_SECONDS = 60
 # 单任务重试抖动比例：在指数退避上叠加 0～该比例的随机等待，打散多线程同时重试的尖峰
 DEFAULT_RETRY_JITTER = 0.5
-# 批级重跑：失败比例超过阈值才开下一轮，轮与轮之间先冷却，轮数到顶就停
+# 批级重跑：可重试失败比例超过阈值才开下一轮，轮与轮之间先冷却，轮数到顶就停
 DEFAULT_BATCH_COOLDOWN_SECONDS = 60
 DEFAULT_BATCH_FAILURE_THRESHOLD = 0.5
 DEFAULT_BATCH_MAX_ROUNDS = 2
@@ -452,26 +460,21 @@ def _edit_core(
                 TIMEOUT_SECONDS, api_key, base_url, model, resolved_size,
                 extra_fields,
             )
-        except httpx.TimeoutException:
-            last_error = "请求超时"
-            _safe_print(f"{tag} 请求超时", file=sys.stderr)
+        except (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError) as error:
+            last_error = f"未能建立连接（{type(error).__name__}）"
+            _safe_print(f"{tag} {last_error}", file=sys.stderr)
             continue
-        except httpx.ConnectError as e:
-            last_error = f"连接失败: {e}"
-            _safe_print(f"{tag} 连接失败: {e}", file=sys.stderr)
-            continue
-        except httpx.HTTPError as e:
-            # ReadError / RemoteProtocolError / DecodeError 等其余网络异常同样重试，
-            # 避免批量模式下单任务连接重置中断整批。
-            last_error = f"网络异常: {e}"
-            _safe_print(f"{tag} 网络异常: {e}", file=sys.stderr)
-            continue
+        except httpx.HTTPError as error:
+            return unknown_outcome(type(error).__name__)
 
         elapsed = time.time() - t0
 
         if resp.status_code == 200:
             _safe_print(f"{tag} API 响应成功，耗时 {elapsed:.1f}s")
             break
+
+        if resp.status_code in UNCERTAIN_STATUS_CODES:
+            return unknown_outcome(f"HTTP {resp.status_code}", resp)
 
         if resp.status_code in RETRYABLE_STATUS_CODES and attempt < max_retries:
             try:
@@ -489,14 +492,16 @@ def _edit_core(
             err_detail = resp.text[:500]
         if output_format == "gif" and resp.status_code == 400:
             err_detail += gif_error_hint(err_detail)
-        return {"success": False, "error": f"HTTP {resp.status_code}: {err_detail}"}
+        return {"success": False, "error": f"HTTP {resp.status_code}: {err_detail}",
+                "batch_retryable": resp.status_code in RETRYABLE_STATUS_CODES}
     else:
-        return {"success": False, "error": f"重试 {max_retries} 次仍然失败。最后错误: {last_error}"}
+        return {"success": False, "error": f"重试 {max_retries} 次仍然失败。最后错误: {last_error}",
+                "batch_retryable": True}
 
     try:
         image_url, b64_data = extract_image_result(resp, image_format=output_format)
     except ImageResponseError as e:
-        return {"success": False, "error": str(e)}
+        return output_failure(resp, str(e))
 
     expected_size = parse_size(resolved_size)
     validate_kwargs = {
@@ -510,20 +515,20 @@ def _edit_core(
         try:
             validate_image_url(image_url)
             _safe_print(f"{tag} 下载图片 from: {redact_url(image_url)}")
-            out_bytes = download_image_bytes(image_url, timeout=90, **validate_kwargs)
-        except (httpx.HTTPError, ImageResponseError) as e:
-            return {"success": False, "error": f"图片下载校验失败: {e}"}
+            out_bytes = retry_output_io(download_image_bytes, image_url, timeout=90, **validate_kwargs)
+        except (httpx.HTTPError, OSError, ImageResponseError) as e:
+            return output_failure(resp, f"图片下载校验失败: {e}")
     else:
         _safe_print(f"{tag} 解码 base64 图片...")
         try:
             out_bytes = decode_base64_image(b64_data, **validate_kwargs)
         except (binascii.Error, ValueError, ImageResponseError) as e:
-            return {"success": False, "error": f"base64 图片校验失败: {e}"}
+            return output_failure(resp, f"base64 图片校验失败: {e}")
 
     try:
-        out = atomic_write_image(output_path, out_bytes, **validate_kwargs)
+        out = retry_output_io(atomic_write_image, output_path, out_bytes, **validate_kwargs)
     except (OSError, OutputPathError, ImageResponseError) as e:
-        return {"success": False, "error": f"图片写入失败: {e}"}
+        return output_failure(resp, f"图片写入失败: {e}")
 
     size_kb = len(out_bytes) / 1024
     _safe_print(f"{tag} 编辑完成，大小 {size_kb:.0f}KB -> {out}")
@@ -634,7 +639,7 @@ def edit_batch(
 
     print(
         f"[heige-image 批量编辑] 共 {num_tasks} 个任务，并发数: {workers}，"
-        f"最多 {max_rounds} 轮（失败比例 > {batch_failure_threshold:.0%} 才开下一轮，"
+        f"最多 {max_rounds} 轮（可重试失败比例 > {batch_failure_threshold:.0%} 才开下一轮，"
         f"冷却 {batch_cooldown}s）"
     )
 
@@ -663,7 +668,7 @@ def edit_batch(
         result["index"] = index
         return index, result
 
-    # 每轮只跑上一轮失败的任务；成功的不再重复请求，避免白烧额度。
+    # 每轮只跑上一轮可重试的任务；成功的不再重复请求，避免白烧额度。
     pending = list(range(num_tasks))
     rounds_used = 0
     for round_index in range(1, max_rounds + 1):
@@ -691,14 +696,15 @@ def edit_batch(
                 status = "OK" if result["success"] else "FAIL"
                 _safe_print(f"[heige-image 批量编辑] 任务 #{idx + 1} {status}")
 
-        failed = [i for i in pending if not results[i]["success"]]
+        # 只重发明确标记的请求失败。响应校验、下载、写盘及未知异常均不可重发。
+        failed = [i for i in pending if not results[i]["success"] and results[i].get("batch_retryable")]
         if not failed:
             break
 
-        # 失败比例按整批算：少量任务偶发失败交给单任务重试兜底，不再整批回头砸上游。
+        # 可重试失败比例按整批算：少量任务偶发失败交给单任务重试兜底，不再整批回头砸上游。
         failed_ratio = len(failed) / num_tasks
         _safe_print(
-            f"[heige-image 批量编辑] 第 {round_index}/{max_rounds} 轮失败 "
+            f"[heige-image 批量编辑] 第 {round_index}/{max_rounds} 轮可重试失败 "
             f"{len(failed)}/{num_tasks}（{failed_ratio:.0%}）"
         )
         if failed_ratio <= batch_failure_threshold:
@@ -818,7 +824,7 @@ def main():
     parser.add_argument(
         "--batch-failure-threshold", type=float, default=DEFAULT_BATCH_FAILURE_THRESHOLD,
         metavar="0-1",
-        help="单轮失败比例超过该值才开下一轮批级重跑（默认: %(default)s，范围 0～1）",
+        help="单轮可重试失败比例超过该值才开下一轮批级重跑（默认: %(default)s，范围 0～1）",
     )
     parser.add_argument(
         "--max-rounds", type=int, default=DEFAULT_BATCH_MAX_ROUNDS, metavar="N",

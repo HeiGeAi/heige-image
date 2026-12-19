@@ -612,6 +612,48 @@ def preflight_batch_outputs(tasks: list, *, default_output_format: str = "png") 
     return prepared
 
 
+# A POST can create a billable job. Only retry explicit temporary refusals;
+# server errors and gateway timeouts can follow a successful upstream POST.
+RETRYABLE_STATUS_CODES = {429, 503}
+UNCERTAIN_STATUS_CODES = {500, 502, 504}
+
+
+def unknown_outcome(reason: str, response=None) -> dict:
+    """Neither retry loop may resubmit a job whose acceptance is unknown."""
+    result = {
+        "success": False,
+        "outcome_unknown": True,
+        "batch_retryable": False,
+        "error": f"结果待确认（{reason}）。请求可能已被受理，已停止自动重发，请先核对服务端记录。",
+    }
+    if response is not None and response.headers.get("x-request-id"):
+        result["request_id"] = response.headers["x-request-id"]
+    return result
+
+
+def retry_output_io(operation, *args, **kwargs):
+    """Retry only an idempotent GET or local write, never the image job itself."""
+    import httpx
+
+    try:
+        return operation(*args, **kwargs)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in {429, 500, 502, 503, 504}:
+            raise
+    except (OSError, httpx.TransportError):
+        pass
+    return operation(*args, **kwargs)
+
+
+def output_failure(response, error: str) -> dict:
+    """Keep the provider's job identifier without retaining image data or a signed URL."""
+    result = {"success": False, "batch_retryable": False, "error": error}
+    request_id = response.headers.get("x-request-id")
+    if request_id:
+        result["request_id"] = request_id
+    return result
+
+
 def atomic_write_image(
     output_path: str | Path,
     data: bytes,

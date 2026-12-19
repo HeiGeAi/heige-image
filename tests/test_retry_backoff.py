@@ -62,7 +62,7 @@ class RetryDelayTests(unittest.TestCase):
                 core = getattr(module, core_name)
                 with (
                     mock.patch.object(module, "_request_once",
-                                      side_effect=module.httpx.TimeoutException("slow")),
+                                      side_effect=module.httpx.ConnectTimeout("slow")),
                     mock.patch.object(module.time, "sleep") as sleep,
                     mock.patch.object(module.random, "uniform", return_value=0.5),
                 ):
@@ -92,7 +92,7 @@ class BatchCooldownTests(unittest.TestCase):
                 root = Path(tmp).resolve()
                 tasks = self._tasks(root)
                 outcomes = [
-                    {"success": False, "error": "boom"},
+                    {"success": False, "error": "HTTP 503", "batch_retryable": True},
                     {"success": True, "path": tasks[1]["output"]},
                     {"success": True, "path": tasks[2]["output"]},
                     {"success": True, "path": tasks[0]["output"]},
@@ -125,7 +125,7 @@ class BatchCooldownTests(unittest.TestCase):
                 root = Path(tmp).resolve()
                 tasks = self._tasks(root)
                 outcomes = [
-                    {"success": False, "error": "boom"},
+                    {"success": False, "error": "HTTP 503", "batch_retryable": True},
                     {"success": True, "path": tasks[1]["output"]},
                     {"success": True, "path": tasks[2]["output"]},
                 ]
@@ -152,7 +152,7 @@ class BatchCooldownTests(unittest.TestCase):
                 tasks = self._tasks(root, count=2)
                 with (
                     mock.patch.object(module, core_name,
-                                      side_effect=lambda **_: {"success": False, "error": "boom"}) as mocked,
+                                      side_effect=lambda **_: {"success": False, "error": "HTTP 503", "batch_retryable": True}) as mocked,
                     mock.patch.object(module.time, "sleep") as sleep,
                 ):
                     results = batch(
@@ -177,7 +177,7 @@ class BatchCooldownTests(unittest.TestCase):
                 tasks = self._tasks(root, count=2)
                 with (
                     mock.patch.object(module, core_name,
-                                      side_effect=lambda **_: {"success": False, "error": "boom"}) as mocked,
+                                      side_effect=lambda **_: {"success": False, "error": "HTTP 503", "batch_retryable": True}) as mocked,
                     mock.patch.object(module.time, "sleep") as sleep,
                 ):
                     results = batch(
