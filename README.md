@@ -4,7 +4,7 @@
 
 ![Version](https://img.shields.io/badge/version-2.1.0-0F766E)
 ![Claude Skill](https://img.shields.io/badge/Claude-Skill-F6ECE4)
-![License](https://img.shields.io/badge/license-MIT-blue)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 **需求驱动设计生图 | Demand-driven, with a built-in design director**
 
@@ -226,11 +226,15 @@ The free layout engine needs only Playwright, no API key at all.
 
 ## 许可证 License
 
-MIT，Copyright (c) 2026 HeiGeAi (Blake Xu)。详见 [LICENSE](./LICENSE)。
+本项目的原创部分采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)。该许可不向 Anthropic 及第 2 条列明的其他主体授权。此前按 MIT 发布的版本仍适用 MIT，第三方内容保留原许可。
+
+Original work is available under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic and the other parties defined there. Earlier MIT versions and third-party materials retain their original licenses.
+
+Copyright (c) 2026 HeiGeAi (Blake Xu)
 
 ## 更多开源工具
 
-本项目属于问问黑哥的开源武器库。全部开源项目的清单、用途和协议，见 [heigeai.com/opensource](https://www.heigeai.com/opensource/)。
+问问黑哥的其他项目、用途和许可说明，见 [heigeai.com/opensource](https://www.heigeai.com/opensource/)。
 
 ### Batch output safety
 
