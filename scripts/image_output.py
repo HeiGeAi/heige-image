@@ -571,6 +571,18 @@ def validate_output_path(output_path: str | Path, *, image_format: str = "png") 
     return output
 
 
+def validate_reference_image(data: bytes) -> None:
+    """Decode the reference before submitting other paid jobs in the batch."""
+    Image = _image_decoder()
+    try:
+        with Image.open(io.BytesIO(data), formats=["JPEG", "PNG", "WEBP", "GIF"]) as image:
+            if image.width * image.height > _MAX_PIXELS:
+                raise ImageResponseError("参考图像素数超出限制")
+            image.load()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ImageResponseError(f"参考图无法解码: {exc}") from exc
+
+
 def preflight_batch_outputs(tasks: list, *, default_output_format: str = "png") -> list:
     """Validate the entire batch before starting any provider request.
 

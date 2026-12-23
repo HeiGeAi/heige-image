@@ -18,6 +18,7 @@ from dataclasses import dataclass
 DEFAULT_MODEL = "gpt-image-2.6-sunburst"
 DEFAULT_OUTPUT_FORMAT = "png"
 VALID_OUTPUT_FORMATS = ("png", "gif")
+VALID_COMPLEXITIES = ("low", "medium", "high")
 
 # 静态图自定义尺寸：宽高都是 16 的倍数，单边 ≤ 3840，长短边比 ≤ 3:1，
 # 总像素 655,360 ~ 8,294,400（4K）。
@@ -207,7 +208,19 @@ def resolve_request_options(
     已知模型按能力表拦截不支持的组合；未知模型名（中转别名）放行，交给服务端判定。
     参数不合法时抛 ValueError，消息可直接展示给用户。
     """
-    output_format = (output_format or DEFAULT_OUTPUT_FORMAT).strip().lower()
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model 必须是非空字符串")
+    if not isinstance(aspect_ratio, str) or (size_map and aspect_ratio not in size_map):
+        raise ValueError(f"aspect_ratio 非法: {aspect_ratio!r}")
+    if size is not None and (not isinstance(size, str) or not size.strip()):
+        raise ValueError("size 必须是宽x高的字符串")
+    if quality is not None and quality not in _ALL_QUALITY_LEVELS:
+        raise ValueError(f"quality 非法: {quality!r}")
+    if complexity is not None and complexity not in VALID_COMPLEXITIES:
+        raise ValueError(f"complexity 非法: {complexity!r}")
+    if not isinstance(output_format, str):
+        raise ValueError("output_format 必须是字符串")
+    output_format = output_format.strip().lower()
     if output_format not in VALID_OUTPUT_FORMATS:
         raise ValueError(
             f"不支持的输出格式: {output_format!r}，可选: {', '.join(VALID_OUTPUT_FORMATS)}"

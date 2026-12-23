@@ -113,6 +113,7 @@ try:
     from .model_profiles import (
         DEFAULT_MODEL,
         DEFAULT_OUTPUT_FORMAT,
+        VALID_COMPLEXITIES,
         VALID_OUTPUT_FORMATS,
         gif_error_hint,
         parse_size,
@@ -122,6 +123,7 @@ except ImportError:
     from model_profiles import (
         DEFAULT_MODEL,
         DEFAULT_OUTPUT_FORMAT,
+        VALID_COMPLEXITIES,
         VALID_OUTPUT_FORMATS,
         gif_error_hint,
         parse_size,
@@ -611,8 +613,10 @@ def generate_batch(
         return [{"success": False, "index": i, "error": f"批量输出校验失败: {exc}"}
                 for i in range(len(tasks))]
     # 全部任务的模型能力 / 参数在发第一个付费请求前校验完。
-    for index, task in enumerate(tasks):
+    for index, task in enumerate(tasks, start=1):
         try:
+            if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
+                raise ValueError("prompt 必须是非空字符串")
             resolve_request_options(
                 model=model,
                 aspect_ratio=task.get("aspect_ratio", "1:1"),
@@ -624,8 +628,8 @@ def generate_batch(
                 frame_count=task.get("frame_count", frame_count),
                 frame_duration_ms=task.get("frame_duration_ms", frame_duration_ms),
             )
-        except ValueError as exc:
-            return [{"success": False, "index": i, "error": f"批量参数校验失败: {exc}"}
+        except (OSError, ValueError) as exc:
+            return [{"success": False, "index": i, "error": f"任务 #{index} 参数校验失败: {exc}"}
                     for i in range(len(tasks))]
     num_tasks = len(tasks)
 
@@ -764,7 +768,7 @@ def main():
         help="画质档位（2.6 / 2.5 支持 xhigh、max；gpt-image-2 只到 high）",
     )
     parser.add_argument(
-        "--complexity", default=None, choices=["low", "medium", "high"],
+        "--complexity", default=None, choices=VALID_COMPLEXITIES,
         help="构图规划复杂度（仅 gpt-image-2.6；不传用模型默认）",
     )
     parser.add_argument(

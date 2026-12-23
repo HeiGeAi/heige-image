@@ -92,6 +92,7 @@ try:
         validate_image_url,
         validate_output_path,
         preflight_batch_outputs,
+        validate_reference_image,
     )
 except ImportError:
     from image_output import (
@@ -112,12 +113,14 @@ except ImportError:
         validate_image_url,
         validate_output_path,
         preflight_batch_outputs,
+        validate_reference_image,
     )
 
 try:
     from .model_profiles import (
         DEFAULT_MODEL,
         DEFAULT_OUTPUT_FORMAT,
+        VALID_COMPLEXITIES,
         VALID_OUTPUT_FORMATS,
         gif_error_hint,
         parse_size,
@@ -127,6 +130,7 @@ except ImportError:
     from model_profiles import (
         DEFAULT_MODEL,
         DEFAULT_OUTPUT_FORMAT,
+        VALID_COMPLEXITIES,
         VALID_OUTPUT_FORMATS,
         gif_error_hint,
         parse_size,
@@ -274,12 +278,33 @@ def resolve_model(cli_model: str | None = None, config: dict | None = None) -> s
 # 图片读取
 # ---------------------------------------------------------------------------
 
+def _input_paths(value) -> list[str]:
+    if isinstance(value, (str, Path)):
+        value = [value]
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError("input 不能为空，须为图片路径或路径列表")
+    if not all(isinstance(p, (str, Path)) and str(p).strip() for p in value):
+        raise ValueError("input 必须是图片路径或非空路径列表")
+    return [str(p) for p in value]
+
+
+def _preflight_inputs(value, outputs: dict[Path, int], index: int) -> None:
+    # Discard one reference at a time instead of keeping the entire batch in memory.
+    for path in _input_paths(value):
+        owner = outputs.get(Path(path).resolve(strict=True))
+        if owner is not None and owner != index:
+            raise ValueError(f"参考图会被任务 #{owner} 覆盖，请为两项指定独立路径")
+        validate_reference_image(read_image_bytes(path)[0])
+
+
 def read_image_bytes(image_path: str) -> tuple[bytes, str]:
     path = Path(image_path)
 
     if not path.exists():
         raise FileNotFoundError(f"图片文件不存在: {image_path}")
 
+    if not path.is_file():
+        raise ValueError(f"图片路径必须是普通文件: {image_path}")
     suffix = path.suffix.lower()
     if suffix not in SUPPORTED_IMAGE_FORMATS:
         raise ValueError(
@@ -398,18 +423,15 @@ def _edit_core(
         return {"success": False, "error": f"输出路径校验失败: {e}"}
 
     # input_image 接受字符串（单图）或路径列表（多图，图1=基底，图2+=参考）
-    input_paths = [input_image] if isinstance(input_image, str) else list(input_image)
-    if not input_paths:
-        return {"success": False, "error": "input 不能为空"}
-
     images = []
     try:
+        input_paths = _input_paths(input_image)
         for i, p in enumerate(input_paths):
             image_bytes, mime_type = read_image_bytes(p)
             images.append((image_bytes, mime_type))
             role = "" if len(input_paths) == 1 else f"（图{i + 1}{'·基底' if i == 0 else '·参考'}）"
             _safe_print(f"{tag} 输入图片{role}: {p} ({mime_type})")
-    except (FileNotFoundError, ValueError) as e:
+    except (OSError, ValueError) as e:
         return {"success": False, "error": str(e)}
 
     resolved_size = options["size"]
@@ -614,8 +636,11 @@ def edit_batch(
         return [{"success": False, "index": i, "error": f"批量输出校验失败: {exc}"}
                 for i in range(len(tasks))]
     # 全部任务的模型能力 / 参数在发第一个付费请求前校验完。
-    for task in tasks:
+    outputs = {Path(task["output"]): i for i, task in enumerate(tasks, start=1)}
+    for index, task in enumerate(tasks, start=1):
         try:
+            if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
+                raise ValueError("prompt 必须是非空字符串")
             resolve_request_options(
                 model=model,
                 aspect_ratio=task.get("aspect_ratio", "1:1"),
@@ -627,8 +652,9 @@ def edit_batch(
                 frame_count=task.get("frame_count", frame_count),
                 frame_duration_ms=task.get("frame_duration_ms", frame_duration_ms),
             )
-        except ValueError as exc:
-            return [{"success": False, "index": i, "error": f"批量参数校验失败: {exc}"}
+            _preflight_inputs(task.get("input"), outputs, index)
+        except (OSError, ValueError) as exc:
+            return [{"success": False, "index": i, "error": f"任务 #{index} 参数校验失败: {exc}"}
                     for i in range(len(tasks))]
     num_tasks = len(tasks)
 
@@ -769,7 +795,7 @@ def main():
         help="画质档位（2.6 / 2.5 支持 xhigh、max；gpt-image-2 只到 high）",
     )
     parser.add_argument(
-        "--complexity", default=None, choices=["low", "medium", "high"],
+        "--complexity", default=None, choices=VALID_COMPLEXITIES,
         help="构图规划复杂度（仅 gpt-image-2.6；不传用模型默认）",
     )
     parser.add_argument(

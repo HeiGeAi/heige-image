@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 from scripts import edit, gen
 
 # (module, core function name, batch function)
@@ -45,7 +47,7 @@ class RetryDelayTests(unittest.TestCase):
             with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 source = root / "source.png"
-                source.write_bytes(b"not-a-real-png")
+                Image.new("RGB", (4, 4)).save(source)
 
                 kwargs = {
                     "prompt": "p",
@@ -80,7 +82,7 @@ class BatchCooldownTests(unittest.TestCase):
     @staticmethod
     def _tasks(root: Path, count: int = 3) -> list:
         source = root / "source.png"
-        source.write_bytes(b"not-a-real-png")
+        Image.new("RGB", (4, 4)).save(source)
         return [
             {"prompt": "p", "input": str(source), "output": str(root / f"{i}.png")}
             for i in range(count)
